@@ -231,8 +231,9 @@ async function listEmailFolders(accessToken, mailbox = null) {
     };
   }
 
-  const foldersList = response.value
-    .filter(folder => folder.displayName !== 'Conversation History')
+  // The count is of the folders listed: 'Conversation History' is left out of both.
+  const folders = response.value.filter(folder => folder.displayName !== 'Conversation History');
+  const foldersList = folders
     .map((folder, index) => {
       return `${index + 1}. ${folder.displayName}\n   ID: ${folder.id}\n   Messages: ${folder.totalItemCount} (${folder.unreadItemCount} unread)\n`;
     }).join('\n');
@@ -240,7 +241,7 @@ async function listEmailFolders(accessToken, mailbox = null) {
   return {
     content: [{
       type: "text",
-      text: `Found ${response.value.length} email folders:\n\n${foldersList}`
+      text: `Found ${folders.length} email folders:\n\n${foldersList}`
     }]
   };
 }
