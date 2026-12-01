@@ -183,10 +183,38 @@ async function listChats(accessToken, params) {
 /**
  * Create a new chat
  */
+/**
+ * Accept members as an array, a JSON-array string or a comma-separated string.
+ * MCP clients that see no declared array type deliver the value as a string.
+ */
+function normalizeMembers(raw) {
+  if (Array.isArray(raw)) return raw.map(String).map(s => s.trim()).filter(Boolean);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const text = raw.trim();
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map(String).map(s => s.trim()).filter(Boolean);
+    } catch (_) { /* fall through to comma split */ }
+  }
+  return text.split(',').map(s => s.trim()).filter(Boolean);
+}
+
 async function createChat(accessToken, params) {
-  const { topic, members } = params;
-  
-  if (!members || !Array.isArray(members) || members.length === 0) {
+  const { topic } = params;
+  let members = normalizeMembers(params.members);
+
+  // Graph requires BOTH participants for a one-on-one chat, including the caller.
+  // A single other member means "direct message that person".
+  let chatType = members.length > 1 ? 'group' : 'oneOnOne';
+  if (members.length === 1) {
+    const me = await callGraphAPI(accessToken, 'GET', 'me?$select=id,userPrincipalName,mail');
+    const self = [me.id, me.userPrincipalName, me.mail].filter(Boolean).map(s => s.toLowerCase());
+    if (!self.includes(members[0].toLowerCase())) members = [me.id, members[0]];
+    chatType = 'oneOnOne';
+  }
+
+  if (!members || members.length === 0) {
     return {
       content: [{ 
         type: "text", 
@@ -197,7 +225,7 @@ async function createChat(accessToken, params) {
   
   // Create the chat object
   const newChat = {
-    chatType: members.length > 1 ? 'group' : 'oneOnOne',
+    chatType,
     members: members.map(member => ({
       '@odata.type': '#microsoft.graph.aadUserConversationMember',
       roles: ['owner'],
@@ -206,7 +234,7 @@ async function createChat(accessToken, params) {
   };
   
   // Add the topic for group chats
-  if (topic && members.length > 1) {
+  if (topic && chatType === 'group') {
     newChat.topic = topic;
   }
   
