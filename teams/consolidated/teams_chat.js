@@ -208,7 +208,7 @@ async function createChat(accessToken, params) {
   // A single other member means "direct message that person".
   let chatType = members.length > 1 ? 'group' : 'oneOnOne';
   if (members.length === 1) {
-    const me = await callGraphAPI(accessToken, 'GET', 'me?$select=id,userPrincipalName,mail');
+    const me = await callGraphAPI(accessToken, 'GET', 'me', null, { $select: 'id,userPrincipalName,mail' });
     const self = [me.id, me.userPrincipalName, me.mail].filter(Boolean).map(s => s.toLowerCase());
     if (!self.includes(members[0].toLowerCase())) members = [me.id, members[0]];
     chatType = 'oneOnOne';

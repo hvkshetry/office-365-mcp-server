@@ -12,7 +12,7 @@ const ME = { id: 'me-id', userPrincipalName: 'hersh@purposeenergy.com', mail: 'h
 beforeEach(() => {
   callGraphAPI.mockReset();
   callGraphAPI.mockImplementation(async (_t, method, path, body) => {
-    if (method === 'GET' && path.startsWith('me')) return ME;
+    if (method === 'GET' && path === 'me') return ME;  // query goes in queryParams, never the path
     if (method === 'POST' && path === 'chats') return { id: '19:new', chatType: body.chatType, topic: body.topic };
     throw new Error(`unexpected ${method} ${path}`);
   });
