@@ -21,6 +21,7 @@ describe('read-only office deployment', () => {
     ['mail', { operation: 'get_attachment', id: 'x' }],
     ['files', { operation: 'search', query: 'layout' }],
     ['files', { operation: 'download', itemId: 'x' }],
+    ['files', { operation: 'cleanup_download', path: 'x' }],
     ['files_map_sharepoint_path', { webUrl: 'https://example.sharepoint.com/x' }],
     ['search', { query: 'as-built' }],
     ['teams_chat', { chatId: 'c', messageId: 'm' }],

@@ -215,7 +215,7 @@ function ownerIdentityRefusal(toolName, args = {}) {
 // takes any call (it has no write path); a tool absent from the manifest is
 // refused whole; a call naming no operation is refused for a tool that has
 // operations. Local temp handling (get_attachment, cleanup_attachment,
-// download) writes nothing to Office and stays allowed.
+// download, cleanup_download) writes nothing to Office and stays allowed.
 // --------------------------------------------------------------------------
 const READ_ONLY_SWITCH = 'OFFICE_MCP_READ_ONLY';
 const READ_ONLY_REFUSAL = 'OFFICE_READ_ONLY';
@@ -237,7 +237,7 @@ const READ_ONLY_TOOL_MANIFEST = Object.freeze({
   teams_channel: new Set(['list', 'get', 'list_messages', 'get_message', 'list_members', 'list_tabs']),
   teams_chat: new Set(['list', 'get', 'list_messages', 'get_message', 'list_members']),
   planner: new Set(['list', 'get', 'get_details', 'get_assignments', 'get_tasks', 'lookup']),
-  files: new Set(['list', 'get', 'download', 'search']),
+  files: new Set(['list', 'get', 'download', 'cleanup_download', 'search']),
   files_map_sharepoint_path: null,
   search: null,
   procurement_read: null,
@@ -275,7 +275,8 @@ function readOnlyRefusal(toolName, args = {}) {
 async function enforceOfficeToolPolicy(toolName, args = {}) {
   const readOnly = readOnlyRefusal(toolName, args);
   if (readOnly) {
-    await recordSideEffect(`${toolName}.${args?.operation || 'unknown'}`, 'blocked', args?.mailbox || null, {
+    const operation = toolName === 'teams_chat' ? _teamsChatOperation(args) : args?.operation;
+    await recordSideEffect(`${toolName}.${operation || 'unknown'}`, 'blocked', args?.mailbox || null, {
       reason: readOnly
     });
     return readOnly;
