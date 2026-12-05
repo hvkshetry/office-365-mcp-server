@@ -16,8 +16,8 @@ const { withMailStructuredContent } = require('./results');
 // fallback matched subject lines only and every tier returned one page whatever maxResults asked. Now every tier
 // follows Graph paging (@odata.nextLink, or Microsoft Search's from/size) up to maxResults (1..MAIL_SEARCH_LIMIT,
 // default 25; at most MAIL_SEARCH_MAX_PAGES pages), the plain-text fallback reads message bodies (a subject $filter
-// over the whole scope plus a scan of subject, body and sender text of the MAIL_BODY_SCAN_LIMIT most recent messages
-// in the date window), and every result states what was searched: fields, engine, pages, messages scanned and
+// over the whole scope plus a scan of subject, body and sender text of up to MAIL_BODY_SCAN_LIMIT messages in the
+// date window, newest first where Graph allows the sort), and every result states what was searched: fields, engine, pages, messages scanned and
 // whether the scan covered its whole window (structuredContent.searched and the text).
 const MAIL_SEARCH_RULE = 'email/search.MAIL_SEARCH_RULE: every tier pages to maxResults; the plain-text fallback '
   + 'scans bodies; every result states what was searched (fields, engine, pages, scanned, window complete)';
@@ -28,6 +28,7 @@ const MAIL_SEARCH_MAX_PAGES = 40;
 const MAIL_BODY_SCAN_LIMIT = 1000;
 const MAIL_BODY_SCAN_PAGE = 100;
 const INDEX_FIELDS = ['subject', 'body', 'from'];
+const ORDER_ANCHOR_FILTER = 'receivedDateTime ge 1900-01-01T00:00:00Z';
 
 function resultLimit(maxResults) {
   const n = Number(maxResults);
@@ -521,20 +522,21 @@ function buildFilterQuery({ query, subject, isRead, startDate, endDate }, { subj
       .split(/\s+/)
       .filter(Boolean)
       .map(t => `contains(subject, '${t.replace(/'/g, "''")}')`);
-  if (subjectTerms && query && query !== '' && query !== '*' && !subject) {
+  if (subjectTerms && query && query !== '' && query !== '*') {
     filters.push(...termFilters(query));
   }
   if (subjectTerms && subject) {
     filters.push(...termFilters(subject));
   }
-  if (isRead !== undefined) {
-    filters.push(`isRead eq ${isRead ? 'true' : 'false'}`);
-  }
+  // Dates lead the other non-text predicates: Graph requires a $orderby property to come first in $filter.
   if (startDate) {
     filters.push(`receivedDateTime ge ${parseRelativeDate(startDate)}T00:00:00Z`);
   }
   if (endDate) {
     filters.push(`receivedDateTime le ${parseRelativeDate(endDate)}T23:59:59Z`);
+  }
+  if (isRead !== undefined) {
+    filters.push(`isRead eq ${isRead ? 'true' : 'false'}`);
   }
   return filters;
 }
@@ -547,6 +549,11 @@ function filterQueryParams(filters, endpoint, top, select) {
   const queryParams = { $top: top, $select: select };
   if (!hasContainsFilter && (!hasFolderSpecificEndpoint || filters.length === 0)) {
     queryParams.$orderby = 'receivedDateTime desc';
+    // An $orderby property must lead the $filter ("InefficientFilter" otherwise): an isRead-only filter gets an
+    // always-true receivedDateTime bound in front of it.
+    if (filters.length > 0 && !filters[0].startsWith('receivedDateTime')) {
+      filters = [ORDER_ANCHOR_FILTER, ...filters];
+    }
   }
   if (filters.length > 0) {
     queryParams.$filter = filters.join(' and ');
@@ -599,8 +606,9 @@ async function searchUsingFilter(accessToken, params) {
 
 /**
  * The plain-text fallback when $search failed or matched nothing (MAIL_SEARCH_RULE): a subject $filter over the
- * whole scope, plus a scan of the subject, body and sender text of the MAIL_BODY_SCAN_LIMIT most recent messages in
- * the date window. Their matches are merged; the result says what each part covered.
+ * whole scope, plus a scan of the subject, body and sender text of up to MAIL_BODY_SCAN_LIMIT messages in the date
+ * window (newest first unless a folder filter forbids the sort). Their matches are merged; the result says what each
+ * part covered, why the scan stopped, and claims evidence of absence only for a fully read window with search words.
  */
 async function searchUsingFilterAndBodyScan(accessToken, params) {
   const { query, subject, isRead, startDate, endDate, endpoint, maxResults, degradedBecause } = params;
@@ -615,7 +623,8 @@ async function searchUsingFilterAndBodyScan(accessToken, params) {
   const scanFilters = buildFilterQuery(params, { subjectTerms: false });
   const scanParams = filterQueryParams(scanFilters, endpoint, MAIL_BODY_SCAN_PAGE,
     'id,subject,from,receivedDateTime,hasAttachments,importance,isRead,body');
-  const scan = { scanned: 0, pages: 0, windowComplete: false, matches: [], error: null };
+  const scan = { scanned: 0, pages: 0, windowComplete: false, matches: [], error: null, stoppedBy: null };
+  const newestFirst = Boolean(scanParams.$orderby);
   try {
     let next = null;
     for (;;) {
@@ -628,7 +637,7 @@ async function searchUsingFilterAndBodyScan(accessToken, params) {
       const batch = Array.isArray(response?.value) ? response.value : [];
       let truncated = false;
       for (const message of batch) {
-        if (scan.scanned >= MAIL_BODY_SCAN_LIMIT) { truncated = true; break; }
+        if (scan.scanned >= MAIL_BODY_SCAN_LIMIT) { truncated = true; scan.stoppedBy = 'scan-limit'; break; }
         scan.scanned += 1;
         const subjectText = String(message.subject || '').toLowerCase();
         const sender = message.from?.emailAddress || {};
@@ -640,14 +649,17 @@ async function searchUsingFilterAndBodyScan(accessToken, params) {
       }
       next = response?.['@odata.nextLink'] || null;
       if (truncated) break;                       // messages of this page left unread: the window is not complete
-      if (!next || batch.length === 0) {
-        scan.windowComplete = !next;
+      if (!next) {
+        scan.windowComplete = true;
         break;
       }
-      if (scan.scanned >= MAIL_BODY_SCAN_LIMIT || scan.pages >= MAIL_SEARCH_MAX_PAGES) break;
+      if (batch.length === 0) { scan.stoppedBy = 'empty-page'; break; }
+      if (scan.scanned >= MAIL_BODY_SCAN_LIMIT) { scan.stoppedBy = 'scan-limit'; break; }
+      if (scan.pages >= MAIL_SEARCH_MAX_PAGES) { scan.stoppedBy = 'page-cap'; break; }
     }
   } catch (error) {
     scan.error = (error && error.message) || 'unknown error';
+    scan.stoppedBy = 'error';
   }
 
   const seen = new Set();
@@ -662,30 +674,45 @@ async function searchUsingFilterAndBodyScan(accessToken, params) {
   const kept = merged.slice(0, limit);
 
   const window = windowText(startDate, endDate);
+  const which = newestFirst ? 'the newest' : 'the first (folder order, not newest-first)';
+  const stopText = {
+    'scan-limit': `stopped at the scan limit of ${MAIL_BODY_SCAN_LIMIT}`,
+    'page-cap': `stopped at the page cap of ${MAIL_SEARCH_MAX_PAGES} page(s)`,
+    'empty-page': 'stopped at an empty page with more pages listed',
+  }[scan.stoppedBy] || 'stopped early';
   const scanSummary = scan.error
-    ? `the body scan FAILED (${scan.error}): message bodies were NOT searched`
+    ? (scan.scanned > 0
+      ? `subject, body and sender text of ${which} ${scan.scanned} message(s) (${window}) before the body scan FAILED `
+        + `(${scan.error}): the rest of the window's bodies were NOT read`
+      : `the body scan FAILED (${scan.error}): message bodies were NOT searched`)
     : `subject, body and sender text of ${scan.scanned} message(s) (${window}; `
       + (scan.windowComplete
         ? 'every message in the window was read)'
-        : `the ${MAIL_BODY_SCAN_LIMIT} most recent only: older messages' bodies were NOT read)`);
+        : `only ${which} ${scan.scanned} were read, ${stopText}: the rest of the window's bodies were NOT read)`);
   const searchedText = `Searched: subject lines over the whole scope (Graph $filter${subjectParams.$filter ? `: ${subjectParams.$filter}` : ''}`
     + `, ${subjectPart.pages} page(s)${subjectPart.hasMore ? ', more exist' : ''}) and ${scanSummary}.`
     + (degradedBecause ? ` Fell back because ${degradedBecause}.` : '');
-  const hasMore = subjectPart.hasMore || merged.length > limit;
+  const scanComplete = !scan.error && scan.windowComplete;
+  // An unread part of the window can hold matches: the result is limited, whatever was returned.
+  const hasMore = subjectPart.hasMore || merged.length > limit || !scanComplete;
   const coverage = searchCoverage('filter-and-body-scan', kept.length, limit, hasMore,
     subjectPart.pages + scan.pages, {
       engine: 'Graph $filter + client body scan',
-      fields: scan.error ? ['subject'] : ['subject', 'body', 'from'],
+      fields: scan.scanned > 0 ? ['subject', 'body', 'from'] : ['subject'],
       filter: subjectParams.$filter || null,
       bodyScan: {
         messagesScanned: scan.scanned, scanLimit: MAIL_BODY_SCAN_LIMIT, window,
-        windowComplete: !scan.error && scan.windowComplete, error: scan.error
+        windowComplete: scanComplete, newestFirst, stoppedBy: scan.stoppedBy, error: scan.error
       },
+      terms: { query: queryTerms, subject: subjectTerms },
       fellBackBecause: degradedBecause || null
     });
-  const evidence = !scan.error && scan.windowComplete && !hasMore
-    ? 'Within that window every message was read, so absence there is evidence.'
-    : 'This is not a complete search, so absence is not evidence.';
+  const noTerms = queryTerms.length === 0 && subjectTerms.length === 0;
+  const evidence = noTerms
+    ? 'No search words were given, so this lists messages and says nothing about absence.'
+    : (scanComplete && !hasMore
+      ? 'Within that window every message was read, so absence there is evidence.'
+      : 'This is not a complete search, so absence is not evidence.');
 
   if (kept.length === 0) {
     return withMailStructuredContent({

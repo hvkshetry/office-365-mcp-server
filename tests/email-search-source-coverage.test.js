@@ -188,6 +188,7 @@ describe('mail search pages to maxResults and reads bodies in the fallback', () 
       if (headers.Prefer) {
         if (scanError) throw new Error(scanError);
         const page = path.includes('scan-page-') ? Number(path.split('scan-page-')[1]) : 0;
+        if (scanPages[page] instanceof Error) throw scanPages[page];
         return scanPages[page];
       }
       return { value: [] };                                           // no subject line matches
@@ -221,7 +222,9 @@ describe('mail search pages to maxResults and reads bodies in the fallback', () 
     const { search } = fallbackHarness({ scanPages: pages });
     const result = await search({ query: 'absent-term', mailbox: 'engineer@example.com' });
     expect(result.structuredContent.searched.bodyScan).toMatchObject({ messagesScanned: MAIL_BODY_SCAN_LIMIT, windowComplete: false });
-    expect(result.content[0].text).toContain("older messages' bodies were NOT read");
+    expect(result.structuredContent.searched.bodyScan).toMatchObject({ stoppedBy: 'scan-limit', newestFirst: true });
+    expect(result.structuredContent.limited).toBe(true);
+    expect(result.content[0].text).toContain(`only the newest ${MAIL_BODY_SCAN_LIMIT} were read, stopped at the scan limit`);
     expect(result.content[0].text).toContain('absence is not evidence');
   });
 
@@ -231,5 +234,43 @@ describe('mail search pages to maxResults and reads bodies in the fallback', () 
     expect(result.structuredContent.searched.fields).toEqual(['subject']);
     expect(result.content[0].text).toContain('body scan FAILED (API call failed with status 503)');
     expect(result.content[0].text).toContain('absence is not evidence');
+  });
+
+  it('keeps the matches and the count of a scan that fails part way, and calls the result partial', async () => {
+    const { search } = fallbackHarness({ scanPages: [
+      { value: [msg(1, { body: { content: 'pump datasheet' } }), msg(2, { body: { content: 'other' } })],
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/scan-page-1' },
+      new Error('API call failed with status 429')
+    ] });
+    const result = await search({ query: 'datasheet', mailbox: 'engineer@example.com' });
+    expect(result.structuredContent.emails.map(e => e.id)).toEqual(['m1']);
+    expect(result.structuredContent.searched.fields).toEqual(['subject', 'body', 'from']);
+    expect(result.structuredContent.searched.bodyScan).toMatchObject({ messagesScanned: 2, windowComplete: false, stoppedBy: 'error' });
+    expect(result.structuredContent).toMatchObject({ hasMore: true, limited: true });
+    expect(result.content[0].text).toContain('2 message(s) (no date window (newest first)) before the body scan FAILED');
+    expect(result.content[0].text).toContain('absence is not evidence');
+  });
+
+  it('puts receivedDateTime first in a sorted isRead filter (Graph InefficientFilter)', async () => {
+    const { search, callGraphAPI } = fallbackHarness({ scanPages: [{ value: [] }] });
+    await search({ query: 'datasheet', mailbox: 'engineer@example.com', isRead: false });
+    const scanCall = callGraphAPI.mock.calls.find(c => c[5] && c[5].Prefer);
+    expect(scanCall[4]).toMatchObject({ $orderby: 'receivedDateTime desc',
+      $filter: 'receivedDateTime ge 1900-01-01T00:00:00Z and isRead eq false' });
+  });
+
+  it('ANDs the query and subject words in the subject filter, so a subject-only hit is not a match', async () => {
+    const { search, callGraphAPI } = fallbackHarness({ scanPages: [{ value: [] }] });
+    await search({ query: 'alpha', subject: 'beta', mailbox: 'engineer@example.com' });
+    const subjectCall = callGraphAPI.mock.calls.find(c => c[4] && c[4].$filter && !(c[5] && c[5].Prefer));
+    expect(subjectCall[4].$filter).toBe("contains(subject, 'alpha') and contains(subject, 'beta')");
+  });
+
+  it('claims no evidence when no search words were given', async () => {
+    const { search } = fallbackHarness({ scanPages: [{ value: [] }] });
+    const result = await search({ query: '*', mailbox: 'engineer@example.com', startDate: '2026-11-01' });
+    expect(result.structuredContent.method).toBe('filter-and-body-scan');
+    expect(result.content[0].text).toContain('No search words were given');
+    expect(result.content[0].text).not.toContain('absence there is evidence');
   });
 });
