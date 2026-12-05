@@ -205,7 +205,81 @@ function ownerIdentityRefusal(toolName, args = {}) {
   return null;
 }
 
+// --------------------------------------------------------------------------
+// Read-only deployment (G3 item 1, 2026-12-05: pe-civil and pe-electrical
+// read mail and SharePoint as evidence and must never write). A deployment
+// switch on the process, never a per-call choice: set (1/true/yes), every
+// call outside READ_ONLY_TOOL_MANIFEST is refused before its handler runs,
+// so no draft, send, upload, move, post, create, update or delete reaches
+// Graph whatever the caller's allowed-tools list says. A tool mapped to null
+// takes any call (it has no write path); a tool absent from the manifest is
+// refused whole; a call naming no operation is refused for a tool that has
+// operations. Local temp handling (get_attachment, cleanup_attachment,
+// download) writes nothing to Office and stays allowed.
+// --------------------------------------------------------------------------
+const READ_ONLY_SWITCH = 'OFFICE_MCP_READ_ONLY';
+const READ_ONLY_REFUSAL = 'OFFICE_READ_ONLY';
+const READ_ONLY_RULE = (
+  'policy.READ_ONLY_RULE: with OFFICE_MCP_READ_ONLY set (1/true/yes) the process takes only the operations of '
+  + 'READ_ONLY_TOOL_MANIFEST and refuses every other call OFFICE_READ_ONLY before its handler runs; a persona '
+  + 'manifest that attaches office-mcp read-only sets the switch on the launch');
+const READ_ONLY_TOOL_MANIFEST = Object.freeze({
+  system: new Set(['about', 'check_status']),
+  mail: new Set([
+    'list', 'read', 'get_attachment', 'cleanup_attachment', 'search', 'focused',
+    'list_drafts', 'list_folders', 'list_rules', 'list_categories'
+  ]),
+  calendar: new Set(['list', 'get']),
+  teams_meeting: new Set([
+    'get', 'find_by_url', 'list_transcripts', 'get_transcript',
+    'list_recordings', 'get_recording', 'get_participants', 'get_insights'
+  ]),
+  teams_channel: new Set(['list', 'get', 'list_messages', 'get_message', 'list_members', 'list_tabs']),
+  teams_chat: new Set(['list', 'get', 'list_messages', 'get_message', 'list_members']),
+  planner: new Set(['list', 'get', 'get_details', 'get_assignments', 'get_tasks', 'lookup']),
+  files: new Set(['list', 'get', 'download', 'search']),
+  files_map_sharepoint_path: null,
+  search: null,
+  procurement_read: null,
+  contacts: new Set(['list', 'search', 'get', 'list_folders']),
+  notifications: new Set(['list']),
+  todo: new Set(['list_lists', 'get_list', 'list_tasks', 'get_task', 'list_checklist']),
+  groups: new Set(['list', 'get', 'list_members', 'list_owners', 'get_drive', 'list_drives']),
+  directory: new Set(['lookup_user', 'get_profile', 'get_manager', 'get_reports', 'get_presence', 'search_users'])
+});
+
+function isReadOnly() {
+  return ['1', 'true', 'yes'].includes(String(process.env[READ_ONLY_SWITCH] || '').trim().toLowerCase());
+}
+
+function readOnlyRefusal(toolName, args = {}) {
+  if (!isReadOnly()) {
+    return null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(READ_ONLY_TOOL_MANIFEST, toolName)) {
+    return `${READ_ONLY_REFUSAL}: ${toolName} is not a read tool; this deployment (${READ_ONLY_SWITCH}) only reads`;
+  }
+  const allowed = READ_ONLY_TOOL_MANIFEST[toolName];
+  if (allowed === null) {
+    return null;
+  }
+  // teams_chat infers an operation-less legacy call (a chatId with content is a send).
+  const operation = toolName === 'teams_chat' ? _teamsChatOperation(args) : args?.operation;
+  if (typeof operation === 'string' && allowed.has(operation)) {
+    return null;
+  }
+  return `${READ_ONLY_REFUSAL}: ${toolName}.${operation || '<missing>'} is not a read operation; this deployment `
+    + `(${READ_ONLY_SWITCH}) only reads (${[...allowed].join(', ')})`;
+}
+
 async function enforceOfficeToolPolicy(toolName, args = {}) {
+  const readOnly = readOnlyRefusal(toolName, args);
+  if (readOnly) {
+    await recordSideEffect(`${toolName}.${args?.operation || 'unknown'}`, 'blocked', args?.mailbox || null, {
+      reason: readOnly
+    });
+    return readOnly;
+  }
   const ownerRefusal = ownerIdentityRefusal(toolName, args);
   if (ownerRefusal) {
     await recordSideEffect(`${toolName}.${args?.operation || 'unknown'}`, 'blocked', args?.mailbox || null, {
@@ -567,6 +641,12 @@ async function enforceCalendarPolicy(args = {}) {
 
 module.exports = {
   LEGAL_TOOL_MANIFEST,
+  READ_ONLY_SWITCH,
+  READ_ONLY_REFUSAL,
+  READ_ONLY_RULE,
+  READ_ONLY_TOOL_MANIFEST,
+  isReadOnly,
+  readOnlyRefusal,
   LEGAL_GATED_TRANSMIT_OPERATIONS,
   GATED_TRANSMIT_OPERATIONS,
   RECIPIENT_GATE_REFUSAL,
