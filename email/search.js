@@ -12,6 +12,71 @@ const config = require('../config');
 const { getFolderIdByName } = require('./folders');
 const { withMailStructuredContent } = require('./results');
 
+// MAIL_SEARCH_RULE (G3 item 3 of the shared fixes, 2026-12-05): a mail search was not evidence of absence. The
+// fallback matched subject lines only and every tier returned one page whatever maxResults asked. Now every tier
+// follows Graph paging (@odata.nextLink, or Microsoft Search's from/size) up to maxResults (1..MAIL_SEARCH_LIMIT,
+// default 25; at most MAIL_SEARCH_MAX_PAGES pages), the plain-text fallback reads message bodies (a subject $filter
+// over the whole scope plus a scan of subject, body and sender text of the MAIL_BODY_SCAN_LIMIT most recent messages
+// in the date window), and every result states what was searched: fields, engine, pages, messages scanned and
+// whether the scan covered its whole window (structuredContent.searched and the text).
+const MAIL_SEARCH_RULE = 'email/search.MAIL_SEARCH_RULE: every tier pages to maxResults; the plain-text fallback '
+  + 'scans bodies; every result states what was searched (fields, engine, pages, scanned, window complete)';
+const MAIL_SEARCH_LIMIT = 1000;          // Graph message $search's own service ceiling
+const MAIL_SEARCH_DEFAULT = 25;
+const MAIL_PAGE_SIZE = 250;
+const MAIL_SEARCH_MAX_PAGES = 40;
+const MAIL_BODY_SCAN_LIMIT = 1000;
+const MAIL_BODY_SCAN_PAGE = 100;
+const INDEX_FIELDS = ['subject', 'body', 'from'];
+
+function resultLimit(maxResults) {
+  const n = Number(maxResults);
+  if (maxResults === undefined || maxResults === null || maxResults === '' || !Number.isFinite(n) || n < 1) {
+    return MAIL_SEARCH_DEFAULT;
+  }
+  return Math.min(Math.floor(n), MAIL_SEARCH_LIMIT);
+}
+
+// An absolute @odata.nextLink carries no /users/<mailbox>/ path for graph-api to anchor on; keep the first page's.
+function anchorHeaders(endpoint) {
+  const match = String(endpoint || '').match(/^\/?users\/([^/?#]+)\//i);
+  if (!match) return {};
+  let mailbox = match[1];
+  try { mailbox = decodeURIComponent(mailbox); } catch (error) { /* keep as given */ }
+  return { 'X-AnchorMailbox': mailbox };
+}
+
+// Follow @odata.nextLink until `limit` values, no next page, an empty page or MAIL_SEARCH_MAX_PAGES pages.
+async function collectPages(accessToken, endpoint, queryParams, limit, headers = {}) {
+  const values = [];
+  let pages = 0;
+  let next = null;
+  for (;;) {
+    const response = next
+      ? await callGraphAPI(accessToken, 'GET', next, null, {}, { ...anchorHeaders(endpoint), ...headers })
+      : await callGraphAPI(accessToken, 'GET', endpoint, null, queryParams, headers);
+    pages += 1;
+    const batch = Array.isArray(response?.value) ? response.value : [];
+    values.push(...batch);
+    next = response?.['@odata.nextLink'] || null;
+    if (!next || batch.length === 0 || values.length >= limit || pages >= MAIL_SEARCH_MAX_PAGES) break;
+  }
+  return { values: values.slice(0, limit), pages, hasMore: Boolean(next) || values.length > limit };
+}
+
+function searchTerms(text) {
+  return String(text || '')
+    .split(/\s+/)
+    .map(t => t.replace(/^["']+|["']+$/g, '').toLowerCase())
+    .filter(Boolean);
+}
+
+function windowText(startDate, endDate) {
+  if (!startDate && !endDate) return 'no date window (newest first)';
+  return `received ${startDate ? `from ${parseRelativeDate(startDate)}` : ''}`
+    + `${startDate && endDate ? ' ' : ''}${endDate ? `to ${parseRelativeDate(endDate)}` : ''}`;
+}
+
 /**
  * Unified email search handler - single powerful search with automatic optimization
  */
@@ -28,7 +93,7 @@ async function handleEmailSearch(args) {
     endDate,         // Optional: ISO or relative
     folderId,        // Optional: folder ID to search in
     folderName,      // Optional: folder name (auto-converts to ID)
-    maxResults = 25, // Optional: max 1000
+    maxResults,      // Optional: 1..1000 (default 25); every tier pages to it (MAIL_SEARCH_RULE)
     useRelevance = false, // Optional: relevance vs date sort
     includeDeleted = false // Optional: include deleted items
   } = args;
@@ -39,6 +104,7 @@ async function handleEmailSearch(args) {
   // "restriction or sort order is too complex" 400 (from/to also fail the filter node itself);
   // they must ride the KQL $search path, which Graph returns already date-sorted.
   const usesKqlOnly = !!(from || to || hasAttachments !== undefined || importance);
+  const limit = resultLimit(maxResults);
 
   try {
     const accessToken = await ensureAuthenticated();
@@ -78,7 +144,7 @@ async function handleEmailSearch(args) {
           return await searchUsingGraphSearch(accessToken, {
             query: kqlOnly,
             endpoint: searchEndpoint,
-            maxResults,
+            maxResults: limit,
             allowEmpty: true
           });
         } catch (error) {
@@ -100,7 +166,7 @@ async function handleEmailSearch(args) {
         startDate,
         endDate,
         endpoint: searchEndpoint,
-        maxResults
+        maxResults: limit
       });
     }
 
@@ -133,7 +199,7 @@ async function handleEmailSearch(args) {
       try {
         return await searchUsingMicrosoftSearchAPI(accessToken, {
           query: kqlQuery,
-          maxResults,
+          maxResults: limit,
           useRelevance,
           includeDeleted
         });
@@ -147,7 +213,7 @@ async function handleEmailSearch(args) {
       return await searchUsingGraphSearch(accessToken, {
         query: kqlQuery,
         endpoint: searchEndpoint,
-        maxResults,
+        maxResults: limit,
         allowEmpty: usesKqlOnly
       });
     } catch (error) {
@@ -171,8 +237,8 @@ async function handleEmailSearch(args) {
           + (error.isEmptyResult ? '' : ' The mailbox search failed; this is not evidence of absence.') }] };
       }
 
-      // Tier 3: Fall back to $filter
-      return await searchUsingFilter(accessToken, {
+      // Tier 3: a subject $filter over the whole scope plus a body scan of the window (MAIL_SEARCH_RULE)
+      return await searchUsingFilterAndBodyScan(accessToken, {
         query,
         from,
         to,
@@ -183,7 +249,7 @@ async function handleEmailSearch(args) {
         startDate,
         endDate,
         endpoint: searchEndpoint,
-        maxResults,
+        maxResults: limit,
         degradedBecause
       });
     }
@@ -323,34 +389,44 @@ function parseRelativeDate(dateStr) {
 }
 
 /**
- * Search using Microsoft Search API for relevance ranking
+ * Search using Microsoft Search API for relevance ranking; pages with from/size to maxResults.
  */
 async function searchUsingMicrosoftSearchAPI(accessToken, params) {
   const { query, maxResults, useRelevance, includeDeleted, mailbox } = params;
-
-  const searchPayload = {
-    requests: [
-      {
-        entityTypes: ["message"],
-        query: {
-          queryString: query
-        },
-        from: 0,
-        size: Math.min(maxResults, 1000),
-        fields: ["subject", "from", "toRecipients", "receivedDateTime", "hasAttachments", "id", "bodyPreview", "importance", "isRead"],
-        enableTopResults: useRelevance
-      }
-    ]
-  };
-
-  const response = await callGraphAPI(
-    accessToken,
-    'POST',
-    'search/query',
-    searchPayload
-  );
-
-  const hits = response.value[0]?.hitsContainers[0]?.hits || [];
+  const limit = resultLimit(maxResults);
+  const hits = [];
+  let pages = 0;
+  let more = false;
+  let total = null;
+  for (;;) {
+    const searchPayload = {
+      requests: [
+        {
+          entityTypes: ["message"],
+          query: {
+            queryString: query
+          },
+          from: hits.length,
+          size: limit - hits.length,
+          fields: ["subject", "from", "toRecipients", "receivedDateTime", "hasAttachments", "id", "bodyPreview", "importance", "isRead"],
+          enableTopResults: useRelevance
+        }
+      ]
+    };
+    const response = await callGraphAPI(
+      accessToken,
+      'POST',
+      'search/query',
+      searchPayload
+    );
+    pages += 1;
+    const container = response?.value?.[0]?.hitsContainers?.[0];
+    const page = container?.hits || [];
+    hits.push(...page);
+    more = !!container?.moreResultsAvailable;
+    if (typeof container?.total === 'number') total = container.total;
+    if (!more || page.length === 0 || hits.length >= limit || pages >= MAIL_SEARCH_MAX_PAGES) break;
+  }
 
   if (hits.length === 0) {
     // Fall through to the next tier rather than terminating. Tier 1 only runs for
@@ -363,53 +439,53 @@ async function searchUsingMicrosoftSearchAPI(accessToken, params) {
     throw new Error('No results from Microsoft Search API, trigger fallback');
   }
 
-  const emails = hits.map(hit => summarizeEmail(hit.resource, hit.hitId));
-  const emailsList = emails.map((email, index) => formatSearchEmail(email, hits[index].resource)).join('\n');
+  const kept = hits.slice(0, limit);
+  const emails = kept.map(hit => summarizeEmail(hit.resource, hit.hitId));
+  const emailsList = emails.map((email, index) => formatSearchEmail(email, kept[index].resource)).join('\n');
 
   const sortNote = useRelevance ? ' (sorted by relevance)' : ' (sorted by date)';
-  const container = response.value[0]?.hitsContainers[0];
-  const coverage = searchCoverage('microsoft-search', hits.length, Math.min(maxResults, 1000),
-    !!container?.moreResultsAvailable || container?.total > hits.length);
+  const coverage = searchCoverage('microsoft-search', kept.length, limit,
+    more || hits.length > limit || (total !== null && total > kept.length), pages,
+    { engine: 'Microsoft Search index', fields: INDEX_FIELDS, query });
 
   return withMailStructuredContent({
     structuredContent: { ...coverage, emails },
     content: [{
       type: "text",
-      text: `Found ${hits.length} emails${sortNote}:\n${coverage.note}\n\n${emailsList}`
+      text: `Found ${kept.length} emails${sortNote}:\n${coverage.note}\n\n${emailsList}`
     }]
   });
 }
 
 /**
- * Search using Graph API $search parameter
+ * Search using Graph API $search parameter; follows @odata.nextLink to maxResults.
  */
 async function searchUsingGraphSearch(accessToken, params) {
   const { query, endpoint, maxResults, allowEmpty = false, mailbox } = params;
+  const limit = resultLimit(maxResults);
 
   const queryParams = {
     // Quote the OData string AND escape its inner KQL phrase quotes. Merely
     // wrapping a query such as subject:"Banthar" produces an invalid request.
     $search: JSON.stringify(query),
-    $top: Math.min(maxResults, 250),
+    $top: Math.min(limit, MAIL_PAGE_SIZE),
     $select: config.EMAIL_SELECT_FIELDS
   };
 
-  const response = await callGraphAPI(
-    accessToken,
-    'GET',
-    endpoint,
-    null,
-    queryParams
-  );
+  const { values, pages, hasMore } = await collectPages(accessToken, endpoint, queryParams, limit);
+  const searched = { engine: 'Graph $search index', fields: INDEX_FIELDS, query };
 
-  if (!response.value || response.value.length === 0) {
+  if (values.length === 0) {
     if (allowEmpty) {
       // Predicates like from:/to:/hasattachment:/importance: are only expressible via $search
       // (a $filter on them triggers a Graph "too complex" 400), so there is no $filter fallback
       // to attempt — a genuine empty result is the answer.
-      return {
-        content: [{ type: "text", text: "No emails found matching your search (bodies were searched)." }]
-      };
+      const coverage = searchCoverage('graph-search', 0, limit, false, pages, searched);
+      return withMailStructuredContent({
+        structuredContent: { ...coverage, emails: [] },
+        content: [{ type: "text", text: "No emails found matching your search (the $search index covers "
+          + `subject, body and sender).\n${coverage.note}` }]
+      });
     }
     console.error('Graph $search returned 0 results, falling back to $filter');
     // Flagged so the caller can tell "Graph looked and found nothing" apart from "Graph
@@ -419,41 +495,22 @@ async function searchUsingGraphSearch(accessToken, params) {
     throw empty;
   }
 
-  const emails = response.value.map(email => summarizeEmail(email));
-  const emailsList = emails.map((email, index) => formatSearchEmail(email, response.value[index])).join('\n');
+  const emails = values.map(email => summarizeEmail(email));
+  const emailsList = emails.map((email, index) => formatSearchEmail(email, values[index])).join('\n');
 
-  const coverage = searchCoverage('graph-search', response.value.length, queryParams.$top,
-    !!response['@odata.nextLink']);
+  const coverage = searchCoverage('graph-search', values.length, limit, hasMore, pages, searched);
   return withMailStructuredContent({
     structuredContent: { ...coverage, emails },
     content: [{
       type: "text",
-      text: `Found ${response.value.length} emails:\n${coverage.note}\n\n${emailsList}`
+      text: `Found ${values.length} emails:\n${coverage.note}\n\n${emailsList}`
     }]
   });
 }
 
-/**
- * Search using $filter parameter (most reliable fallback)
- */
-async function searchUsingFilter(accessToken, params) {
-  // NOTE: from/to/hasAttachments/importance are intentionally NOT handled here. They are routed
-  // through the KQL $search path upstream (handleEmailSearch), because a Graph message $filter on
-  // those properties returns "The restriction or sort order is too complex for this operation"
-  // (and to/from fail the filter node outright). This function builds $filter only for text
-  // (contains), isRead, and date-range predicates.
-  const {
-    query,
-    subject,
-    isRead,
-    startDate,
-    endDate,
-    endpoint,
-    maxResults
-  , mailbox, degradedBecause } = params;
-
-  let filters = [];
-
+// The subject/isRead/date $filter of the fallback and of an explicit subject-only search.
+function buildFilterQuery({ query, subject, isRead, startDate, endDate }, { subjectTerms = true } = {}) {
+  const filters = [];
   // Tokenise multi-word queries. `contains()` is a literal substring match, so a
   // multi-word query used whole ("Air Products PRISM membrane") only matches a subject
   // containing that exact run of characters — which almost never happens, and the caller
@@ -464,91 +521,186 @@ async function searchUsingFilter(accessToken, params) {
       .split(/\s+/)
       .filter(Boolean)
       .map(t => `contains(subject, '${t.replace(/'/g, "''")}')`);
-
-  if (query && query !== '' && query !== '*' && !subject) {
+  if (subjectTerms && query && query !== '' && query !== '*' && !subject) {
     filters.push(...termFilters(query));
   }
-
-  if (subject) {
+  if (subjectTerms && subject) {
     filters.push(...termFilters(subject));
   }
-
   if (isRead !== undefined) {
     filters.push(`isRead eq ${isRead ? 'true' : 'false'}`);
   }
-
-  const dateField = 'receivedDateTime';
-
   if (startDate) {
-    const date = parseRelativeDate(startDate);
-    filters.push(`${dateField} ge ${date}T00:00:00Z`);
+    filters.push(`receivedDateTime ge ${parseRelativeDate(startDate)}T00:00:00Z`);
   }
-
   if (endDate) {
-    const date = parseRelativeDate(endDate);
-    filters.push(`${dateField} le ${date}T23:59:59Z`);
+    filters.push(`receivedDateTime le ${parseRelativeDate(endDate)}T23:59:59Z`);
   }
+  return filters;
+}
 
-  const filterQuery = filters.length > 0 ? filters.join(' and ') : null;
-
+function filterQueryParams(filters, endpoint, top, select) {
   // Graph API rejects $orderby combined with contains() in $filter
   // ("The restriction or sort order is too complex for this operation")
   const hasContainsFilter = filters.some(f => f.includes('contains('));
   const hasFolderSpecificEndpoint = endpoint && endpoint.includes('mailFolders');
-  const shouldIncludeOrderBy = !hasContainsFilter && (!hasFolderSpecificEndpoint || filters.length === 0);
-
-  const queryParams = {
-    $top: Math.min(maxResults, 250),
-    $select: config.EMAIL_SELECT_FIELDS
-  };
-
-  if (shouldIncludeOrderBy) {
+  const queryParams = { $top: top, $select: select };
+  if (!hasContainsFilter && (!hasFolderSpecificEndpoint || filters.length === 0)) {
     queryParams.$orderby = 'receivedDateTime desc';
   }
-
-  if (filterQuery) {
-    queryParams.$filter = filterQuery;
+  if (filters.length > 0) {
+    queryParams.$filter = filters.join(' and ');
   }
+  return queryParams;
+}
 
-  const response = await callGraphAPI(
-    accessToken,
-    'GET',
-    endpoint,
-    null,
-    queryParams
-  );
+/**
+ * Explicit subject-only (or date/status-only) search: $filter, paged to maxResults.
+ */
+async function searchUsingFilter(accessToken, params) {
+  // NOTE: from/to/hasAttachments/importance are intentionally NOT handled here. They are routed
+  // through the KQL $search path upstream (handleEmailSearch), because a Graph message $filter on
+  // those properties returns "The restriction or sort order is too complex for this operation"
+  // (and to/from fail the filter node outright). This function builds $filter only for text
+  // (contains), isRead, and date-range predicates.
+  const { endpoint, maxResults } = params;
+  const limit = resultLimit(maxResults);
+  const filters = buildFilterQuery(params);
+  const queryParams = filterQueryParams(filters, endpoint, Math.min(limit, MAIL_PAGE_SIZE), config.EMAIL_SELECT_FIELDS);
+  const { values, pages, hasMore } = await collectPages(accessToken, endpoint, queryParams, limit);
+  const hasText = filters.some(f => f.includes('contains('));
+  const coverage = searchCoverage('subject-filter', values.length, limit, hasMore, pages, {
+    engine: 'Graph $filter', fields: hasText ? ['subject'] : [], filter: queryParams.$filter || null
+  });
 
-  if (!response.value || response.value.length === 0) {
-    // Say what was actually searched. This tier matches on SUBJECT only, so a miss here
-    // does not mean the mailbox has nothing — it means no subject line matched. Without
-    // this, callers read a bare "No emails found" as an authoritative empty result.
-    const searched = filterQuery
-      ? `subject-line match on: ${filterQuery}`
-      : 'no text predicate';
-    const why = degradedBecause ? `\nFell back because ${degradedBecause}.` : '';
-    return {
+  if (values.length === 0) {
+    const searched = queryParams.$filter ? `subject-line match on: ${queryParams.$filter}` : 'no text predicate';
+    return withMailStructuredContent({
+      structuredContent: { ...coverage, emails: [] },
       content: [{
         type: "text",
-        text: `No emails found (filter fallback searched SUBJECT LINES ONLY — ${searched}).${why}\n`
-            + `Message bodies were NOT searched, so this is not evidence the mailbox has nothing. `
-            + `Try a single distinctive keyword, or the 'from' parameter to search by sender.`
+        text: `No emails found (filter searched SUBJECT LINES ONLY — ${searched}).\n`
+            + `Message bodies were NOT searched; pass the words as query to search bodies too.\n${coverage.note}`
       }]
-    };
+    });
   }
 
-  const emails = response.value.map(email => summarizeEmail(email));
-  const emailsList = emails.map((email, index) => formatSearchEmail(email, response.value[index])).join('\n');
-
-  const why = degradedBecause ? ` — fell back because ${degradedBecause}` : '';
-  const coverage = searchCoverage('subject-filter', response.value.length, queryParams.$top,
-    !!response['@odata.nextLink']);
+  const emails = values.map(email => summarizeEmail(email));
+  const emailsList = emails.map((email, index) => formatSearchEmail(email, values[index])).join('\n');
   return withMailStructuredContent({
     structuredContent: { ...coverage, emails },
     content: [{
       type: "text",
-      text: `Found ${response.value.length} emails (filter fallback, SUBJECT LINES ONLY${why}).\n`
-          + `Message bodies were NOT searched, so matches that appear only in a body are missing `
-          + `from this list.\n${coverage.note}\n\n${emailsList}`
+      text: `Found ${values.length} emails (filter, SUBJECT LINES ONLY${hasText ? '' : ': no text predicate'}).\n`
+          + `${coverage.note}\n\n${emailsList}`
+    }]
+  });
+}
+
+/**
+ * The plain-text fallback when $search failed or matched nothing (MAIL_SEARCH_RULE): a subject $filter over the
+ * whole scope, plus a scan of the subject, body and sender text of the MAIL_BODY_SCAN_LIMIT most recent messages in
+ * the date window. Their matches are merged; the result says what each part covered.
+ */
+async function searchUsingFilterAndBodyScan(accessToken, params) {
+  const { query, subject, isRead, startDate, endDate, endpoint, maxResults, degradedBecause } = params;
+  const limit = resultLimit(maxResults);
+
+  const filters = buildFilterQuery(params);
+  const subjectParams = filterQueryParams(filters, endpoint, Math.min(limit, MAIL_PAGE_SIZE), config.EMAIL_SELECT_FIELDS);
+  const subjectPart = await collectPages(accessToken, endpoint, subjectParams, limit);
+
+  const queryTerms = searchTerms(query).filter(t => t !== '*');
+  const subjectTerms = searchTerms(subject);
+  const scanFilters = buildFilterQuery(params, { subjectTerms: false });
+  const scanParams = filterQueryParams(scanFilters, endpoint, MAIL_BODY_SCAN_PAGE,
+    'id,subject,from,receivedDateTime,hasAttachments,importance,isRead,body');
+  const scan = { scanned: 0, pages: 0, windowComplete: false, matches: [], error: null };
+  try {
+    let next = null;
+    for (;;) {
+      const response = next
+        ? await callGraphAPI(accessToken, 'GET', next, null, {},
+          { ...anchorHeaders(endpoint), Prefer: 'outlook.body-content-type="text"' })
+        : await callGraphAPI(accessToken, 'GET', endpoint, null, scanParams,
+          { Prefer: 'outlook.body-content-type="text"' });
+      scan.pages += 1;
+      const batch = Array.isArray(response?.value) ? response.value : [];
+      let truncated = false;
+      for (const message of batch) {
+        if (scan.scanned >= MAIL_BODY_SCAN_LIMIT) { truncated = true; break; }
+        scan.scanned += 1;
+        const subjectText = String(message.subject || '').toLowerCase();
+        const sender = message.from?.emailAddress || {};
+        const text = [subjectText, String(message.body?.content || '').toLowerCase(),
+          String(sender.address || '').toLowerCase(), String(sender.name || '').toLowerCase()].join('\n');
+        if (queryTerms.every(t => text.includes(t)) && subjectTerms.every(t => subjectText.includes(t))) {
+          scan.matches.push(message);
+        }
+      }
+      next = response?.['@odata.nextLink'] || null;
+      if (truncated) break;                       // messages of this page left unread: the window is not complete
+      if (!next || batch.length === 0) {
+        scan.windowComplete = !next;
+        break;
+      }
+      if (scan.scanned >= MAIL_BODY_SCAN_LIMIT || scan.pages >= MAIL_SEARCH_MAX_PAGES) break;
+    }
+  } catch (error) {
+    scan.error = (error && error.message) || 'unknown error';
+  }
+
+  const seen = new Set();
+  const merged = [];
+  for (const message of [...subjectPart.values, ...scan.matches]) {
+    const key = message.id || `${message.subject}|${message.receivedDateTime}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(message);
+  }
+  merged.sort((a, b) => String(b.receivedDateTime || '').localeCompare(String(a.receivedDateTime || '')));
+  const kept = merged.slice(0, limit);
+
+  const window = windowText(startDate, endDate);
+  const scanSummary = scan.error
+    ? `the body scan FAILED (${scan.error}): message bodies were NOT searched`
+    : `subject, body and sender text of ${scan.scanned} message(s) (${window}; `
+      + (scan.windowComplete
+        ? 'every message in the window was read)'
+        : `the ${MAIL_BODY_SCAN_LIMIT} most recent only: older messages' bodies were NOT read)`);
+  const searchedText = `Searched: subject lines over the whole scope (Graph $filter${subjectParams.$filter ? `: ${subjectParams.$filter}` : ''}`
+    + `, ${subjectPart.pages} page(s)${subjectPart.hasMore ? ', more exist' : ''}) and ${scanSummary}.`
+    + (degradedBecause ? ` Fell back because ${degradedBecause}.` : '');
+  const hasMore = subjectPart.hasMore || merged.length > limit;
+  const coverage = searchCoverage('filter-and-body-scan', kept.length, limit, hasMore,
+    subjectPart.pages + scan.pages, {
+      engine: 'Graph $filter + client body scan',
+      fields: scan.error ? ['subject'] : ['subject', 'body', 'from'],
+      filter: subjectParams.$filter || null,
+      bodyScan: {
+        messagesScanned: scan.scanned, scanLimit: MAIL_BODY_SCAN_LIMIT, window,
+        windowComplete: !scan.error && scan.windowComplete, error: scan.error
+      },
+      fellBackBecause: degradedBecause || null
+    });
+  const evidence = !scan.error && scan.windowComplete && !hasMore
+    ? 'Within that window every message was read, so absence there is evidence.'
+    : 'This is not a complete search, so absence is not evidence.';
+
+  if (kept.length === 0) {
+    return withMailStructuredContent({
+      structuredContent: { ...coverage, emails: [] },
+      content: [{ type: "text", text: `No emails found. ${searchedText}\n${evidence}` }]
+    });
+  }
+
+  const emails = kept.map(email => summarizeEmail(email));
+  const emailsList = emails.map((email, index) => formatSearchEmail(email, kept[index])).join('\n');
+  return withMailStructuredContent({
+    structuredContent: { ...coverage, emails },
+    content: [{
+      type: "text",
+      text: `Found ${kept.length} emails (fallback). ${searchedText}\n${evidence}\n${coverage.note}\n\n${emailsList}`
     }]
   });
 }
@@ -574,16 +726,17 @@ function formatSearchEmail(email, source) {
   return `- ${email.subject}${attachments}${importance}${unread}\n  From: ${email.from}\n  Date: ${date}\n  ID: ${email.id}\n`;
 }
 
-// A result page is not a completeness claim. Graph message $search also has
-// a service ceiling of 1,000 results even when the mailbox has more matches.
-function searchCoverage(method, returned, pageLimit, hasMore) {
+// A result is not a completeness claim unless it says so. Graph message $search has a service ceiling of 1,000
+// results even when the mailbox has more matches. `searched` states what was searched (MAIL_SEARCH_RULE).
+function searchCoverage(method, returned, pageLimit, hasMore, pages = 1, searched = {}) {
   const limited = hasMore || returned >= pageLimit;
   return {
-    method, returned, pageLimit, hasMore, limited,
-    serviceLimit: method === 'graph-search' ? 1000 : null,
+    method, returned, pageLimit, hasMore, limited, pages,
+    serviceLimit: method === 'graph-search' ? MAIL_SEARCH_LIMIT : null,
+    searched: { method, ...searched, pages },
     note: limited
-      ? `PARTIAL SEARCH: returned one page (limit ${pageLimit}); additional matches may exist. Narrow the date range or query before claiming completeness.`
-      : 'One result page returned; search-index results are not a mailbox completeness guarantee.'
+      ? `PARTIAL SEARCH: returned ${returned} (limit ${pageLimit}, ${pages} page(s)); additional matches may exist. Raise maxResults (up to ${MAIL_SEARCH_LIMIT}) or narrow the date range or query before claiming completeness.`
+      : `Every match this search returned is listed (${pages} page(s)); a search index can lag new mail.`
   };
 }
 
@@ -726,4 +879,10 @@ async function searchEmailsSimple(accessToken, params) {
   };
 }
 
-module.exports = { handleEmailSearch };
+module.exports = {
+  handleEmailSearch,
+  MAIL_SEARCH_RULE,
+  MAIL_SEARCH_LIMIT,
+  MAIL_SEARCH_MAX_PAGES,
+  MAIL_BODY_SCAN_LIMIT
+};

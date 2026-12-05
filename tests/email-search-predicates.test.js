@@ -153,20 +153,20 @@ describe('multi-word query tokenisation in the $filter fallback', () => {
     }
   });
 
-  it('says the fallback searched subject lines only when it finds nothing', async () => {
+  it('says what the fallback searched when it finds nothing (MAIL_SEARCH_RULE)', async () => {
     const { handleEmailSearch } = loadSearchWithMocks();
     const res = await handleEmailSearch({ query: 'somethingthatdoesnotexist' });
     const text = res.content.map((c) => c.text).join('\n');
-    // A bare "No emails found" reads as an authoritative empty mailbox; it isn't.
-    expect(text).toMatch(/SUBJECT LINES ONLY/i);
-    expect(text).toMatch(/bodies were not searched/i);
+    // A bare "No emails found" reads as an authoritative empty mailbox; the result names its coverage instead.
+    expect(text).toMatch(/subject lines over the whole scope/i);
+    expect(text).toMatch(/subject, body and sender text of 0 message/i);
   });
 });
 
 // A subject-only result that LOOKS authoritative is the failure mode: a caller reads it as
 // "the mailbox has nothing" when bodies were never read. These assert the degradation is
 // always visible, and that a transient $search error is distinguishable from a real empty.
-describe('the subject-only degradation announces itself', () => {
+describe('the fallback announces what it searched', () => {
   // Graph answers $search with an error, then answers the $filter fallback with hits.
   function loadWithSearchError(message) {
     jest.resetModules();
@@ -184,13 +184,13 @@ describe('the subject-only degradation announces itself', () => {
     return { handleEmailSearch };
   }
 
-  it('labels a RESULTS list as subject-only and names the transient cause', async () => {
+  it('labels a fallback RESULTS list with what it searched and names the transient cause', async () => {
     const { handleEmailSearch } = loadWithSearchError('API call failed with status 401: token expired');
     const res = await handleEmailSearch({ query: 'Chiller', mailbox: 'mailbox@example.com' });
     const text = res.content.map((c) => c.text).join('\n');
     // The old text said only "(using filter fallback)" — easy to read past when hits came back.
-    expect(text).toMatch(/SUBJECT LINES ONLY/i);
-    expect(text).toMatch(/bodies were NOT searched/i);
+    expect(text).toMatch(/Found 1 emails \(fallback\)/);
+    expect(text).toMatch(/subject, body and sender text/i);
     expect(text).toMatch(/401/);
   });
 

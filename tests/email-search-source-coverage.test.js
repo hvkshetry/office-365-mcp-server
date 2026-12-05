@@ -111,11 +111,16 @@ describe('source-review searches preserve full-text predicates and disclose boun
     expect(callGraphAPI).toHaveBeenCalledTimes(1);
   });
 
-  it('marks a nextLink result partial even below the requested limit', async () => {
+  it('follows nextLink and marks a result partial when the page cap stops it (MAIL_SEARCH_RULE)', async () => {
     const { search, callGraphAPI } = setup();
-    callGraphAPI.mockResolvedValue({ value: [message], '@odata.nextLink': 'https://graph.microsoft.com/v1.0/next' });
+    let n = 0;
+    callGraphAPI.mockImplementation(async () => ({ value: [{ ...message, id: `m${n++}` }],
+      '@odata.nextLink': 'https://graph.microsoft.com/v1.0/next' }));
+    const { MAIL_SEARCH_MAX_PAGES } = require('../email/search');
     const result = await search({ query: 'Banthar', mailbox: 'engineer@example.com', maxResults: 1000 });
-    expect(result.structuredContent).toMatchObject({ limited: true, hasMore: true, pageLimit: 250, returned: 1, serviceLimit: 1000 });
+    expect(callGraphAPI).toHaveBeenCalledTimes(MAIL_SEARCH_MAX_PAGES);
+    expect(result.structuredContent).toMatchObject({ limited: true, hasMore: true, pageLimit: 1000,
+      returned: MAIL_SEARCH_MAX_PAGES, pages: MAIL_SEARCH_MAX_PAGES, serviceLimit: 1000 });
     expect(result.content[0].text).toContain('PARTIAL SEARCH');
   });
 
@@ -125,12 +130,13 @@ describe('source-review searches preserve full-text predicates and disclose boun
     expect(result.structuredContent.limited).toBe(true);
   });
 
-  it('discloses the remaining simple-query subject-only fallback', async () => {
+  it('falls back to a subject filter plus a body scan, and says so', async () => {
     const { search, callGraphAPI } = setup();
     callGraphAPI.mockRejectedValueOnce(new Error('invalid search'));
-    const result = await search({ query: 'Banthar', mailbox: 'engineer@example.com' });
-    expect(result.content[0].text).toContain('SUBJECT LINES ONLY');
-    expect(result.structuredContent.method).toBe('subject-filter');
+    const result = await search({ query: 'Drawing', mailbox: 'engineer@example.com' });
+    expect(result.structuredContent.method).toBe('filter-and-body-scan');
+    expect(result.structuredContent.searched.fields).toEqual(['subject', 'body', 'from']);
+    expect(result.content[0].text).toContain('$search failed (invalid search)');
   });
 
   it('supports a subject predicate with no query field', async () => {
@@ -145,5 +151,85 @@ describe('source-review searches preserve full-text predicates and disclose boun
     callGraphAPI.mockResolvedValue({ value: [{ hitsContainers: [{ hits: [{ resource: message }], moreResultsAvailable: true, total: 8 }] }] });
     const result = await search({ query: 'Banthar', useRelevance: true });
     expect(result.structuredContent).toMatchObject({ method: 'microsoft-search', hasMore: true, limited: true });
+  });
+});
+
+// MAIL_SEARCH_RULE (G3 item 3, 2026-12-05): paging to maxResults, a body-reading fallback, a stated coverage.
+describe('mail search pages to maxResults and reads bodies in the fallback', () => {
+  const at = (i) => `2026-11-${String(30 - (i % 28)).padStart(2, '0')}T12:00:00Z`;
+  const msg = (i, extra = {}) => ({ ...message, id: `m${i}`, receivedDateTime: at(i), ...extra });
+
+  it('fills maxResults across $search pages and anchors the nextLink on the mailbox', async () => {
+    const { search, callGraphAPI } = setup();
+    callGraphAPI
+      .mockResolvedValueOnce({ value: Array.from({ length: 250 }, (_, i) => msg(i)),
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/users/engineer@example.com/messages?$skiptoken=x' })
+      .mockResolvedValueOnce({ value: Array.from({ length: 250 }, (_, i) => msg(250 + i)),
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/next2' });
+    const result = await search({ query: 'Banthar', mailbox: 'engineer@example.com', maxResults: 300 });
+    expect(callGraphAPI).toHaveBeenCalledTimes(2);
+    expect(callGraphAPI.mock.calls[1][2]).toContain('$skiptoken=x');
+    expect(callGraphAPI.mock.calls[1][5]).toMatchObject({ 'X-AnchorMailbox': 'engineer@example.com' });
+    expect(result.structuredContent).toMatchObject({ method: 'graph-search', returned: 300, pages: 2, limited: true });
+    expect(result.structuredContent.searched).toMatchObject({ engine: 'Graph $search index', fields: ['subject', 'body', 'from'] });
+  });
+
+  it.each([[0, 25], [-5, 25], ['abc', 25], [null, 25], ['50', 50], [5000, 250]])(
+    'reads maxResults %p as a first page of %p', async (maxResults, top) => {
+      const { search, callGraphAPI } = setup();
+      await search({ query: 'Banthar', mailbox: 'engineer@example.com', maxResults });
+      expect(callGraphAPI.mock.calls[0][4].$top).toBe(top);
+    });
+
+  function fallbackHarness({ scanPages, scanError } = {}) {
+    const { search, callGraphAPI } = setup();
+    callGraphAPI.mockImplementation(async (_t, _m, path, _d, params = {}, headers = {}) => {
+      if (params.$search) return { value: [] };                       // the index matched nothing
+      if (headers.Prefer) {
+        if (scanError) throw new Error(scanError);
+        const page = path.includes('scan-page-') ? Number(path.split('scan-page-')[1]) : 0;
+        return scanPages[page];
+      }
+      return { value: [] };                                           // no subject line matches
+    });
+    return { search, callGraphAPI };
+  }
+
+  it('finds a match that is only in a body and says the whole window was read', async () => {
+    const { search, callGraphAPI } = fallbackHarness({ scanPages: [
+      { value: [msg(1, { subject: 'Re: site', body: { content: 'the signal exchange LIST is attached' } }),
+                msg(2, { subject: 'other', body: { content: 'nothing here' } })],
+        '@odata.nextLink': 'https://graph.microsoft.com/v1.0/scan-page-1' },
+      { value: [msg(3, { subject: 'third', body: { content: 'signal exchange list rev 2' } })] }
+    ] });
+    const result = await search({ query: 'signal exchange list', mailbox: 'engineer@example.com', startDate: '2026-11-01' });
+    const scanCall = callGraphAPI.mock.calls.find(c => c[5] && c[5].Prefer);
+    expect(scanCall[4].$filter).toBe('receivedDateTime ge 2026-11-01T00:00:00Z');
+    expect(scanCall[4].$select).toContain('body');
+    expect(result.structuredContent.emails.map(e => e.id).sort()).toEqual(['m1', 'm3']);
+    expect(result.structuredContent.searched.bodyScan).toMatchObject({ messagesScanned: 3, windowComplete: true });
+    expect(result.content[0].text).toContain('every message in the window was read');
+    expect(result.content[0].text).toContain('$search matched nothing');
+    expect(result.content[0].text).toContain('absence there is evidence');
+  });
+
+  it('says older bodies were not read when the scan limit stops it', async () => {
+    const { MAIL_BODY_SCAN_LIMIT } = require('../email/search');
+    const pages = Array.from({ length: MAIL_BODY_SCAN_LIMIT / 100 + 1 }, (_, p) => ({
+      value: Array.from({ length: 100 }, (_, i) => msg(p * 100 + i, { body: { content: 'unrelated' } })),
+      '@odata.nextLink': `https://graph.microsoft.com/v1.0/scan-page-${p + 1}` }));
+    const { search } = fallbackHarness({ scanPages: pages });
+    const result = await search({ query: 'absent-term', mailbox: 'engineer@example.com' });
+    expect(result.structuredContent.searched.bodyScan).toMatchObject({ messagesScanned: MAIL_BODY_SCAN_LIMIT, windowComplete: false });
+    expect(result.content[0].text).toContain("older messages' bodies were NOT read");
+    expect(result.content[0].text).toContain('absence is not evidence');
+  });
+
+  it('reports a failed body scan as subject-only, never as evidence', async () => {
+    const { search } = fallbackHarness({ scanError: 'API call failed with status 503' });
+    const result = await search({ query: 'absent-term', mailbox: 'engineer@example.com' });
+    expect(result.structuredContent.searched.fields).toEqual(['subject']);
+    expect(result.content[0].text).toContain('body scan FAILED (API call failed with status 503)');
+    expect(result.content[0].text).toContain('absence is not evidence');
   });
 });
