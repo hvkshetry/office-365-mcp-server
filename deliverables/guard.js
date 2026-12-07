@@ -9,6 +9,7 @@
  */
 
 const { spawn } = require('child_process');
+const fs = require('fs');
 const path = require('path');
 
 const RULING_ID = 'HOUSE-DELIVERABLES-ONLY-THROUGH-GOVERNING-COMMAND-20261207';
@@ -33,10 +34,22 @@ const REFUSED = 'OFFICE_DELIVERABLE_GUARD_REFUSED';
 const CHECK_TIMEOUT_MS = 120000;
 const SHIM = path.join(__dirname, 'outward_check.py');
 
-/** The monorepo checkout holding the checker: OFFICE_MCP_PURANOS_ROOT, else the checkout this server sits in
- * (<monorepo>/servers/office-mcp). */
+const CHECKER_REL = path.join('libs', 'engineering-utils', 'src', 'engineering_utils', 'house_standards',
+  'deliverable_provenance.py');
+const ROOT_RESOLUTION_RULE = 'MONOREPO_ROOT_RESOLUTION_RULE: the checker\'s monorepo is OFFICE_MCP_PURANOS_ROOT when set; '
+  + 'otherwise the first of the started script\'s own path (<monorepo>/servers/office-mcp/index.js, as launched, '
+  + 'before symlink resolution) and this module\'s real path that holds the checker; with none, the module path, '
+  + 'which the shim refuses by name (fail closed)';
+
+/** The monorepo checkout holding the checker (ROOT_RESOLUTION_RULE). A persona starts this server through the
+ * monorepo's servers/office-mcp symlink, and node resolves the module's __dirname through it, so the launched
+ * path is tried first. */
 function monorepoRoot() {
-  return process.env.OFFICE_MCP_PURANOS_ROOT || path.resolve(__dirname, '..', '..', '..');
+  if (process.env.OFFICE_MCP_PURANOS_ROOT) return process.env.OFFICE_MCP_PURANOS_ROOT;
+  const candidates = [];
+  if (process.argv[1]) candidates.push(path.resolve(path.dirname(path.resolve(process.argv[1])), '..', '..'));
+  candidates.push(path.resolve(__dirname, '..', '..', '..'));
+  return candidates.find(root => fs.existsSync(path.join(root, CHECKER_REL))) || candidates[candidates.length - 1];
 }
 
 function runShim(request) {
@@ -127,4 +140,4 @@ async function deliverableRefusal({ channel, operation, documents, confirm = nul
     + `(${RULING_ID})`;
 }
 
-module.exports = { DELIVERABLE_GUARD_RULE, GATE_UNAVAILABLE, REFUSED, RULING_ID, deliverableRefusal, monorepoRoot };
+module.exports = { DELIVERABLE_GUARD_RULE, ROOT_RESOLUTION_RULE, GATE_UNAVAILABLE, REFUSED, RULING_ID, deliverableRefusal, monorepoRoot };
