@@ -13,6 +13,7 @@ const { validateId } = require('../utils/validate');
 const config = require('../config');
 const { enforceMailPolicy, getExecutionPolicy, recipientGateRefusal, recordSideEffect } = require('../policy');
 const sendOnce = require('./send-once');
+const { deliverableRefusal } = require('../deliverables/guard');
 
 // Submodule imports
 const { handleEmailSearch } = require('./search');
@@ -42,6 +43,12 @@ const MIME_MAP = {
 };
 
 function buildFileAttachments(filePaths) {
+  return readFileAttachments(filePaths).map(read => read.attachment);
+}
+
+// Each file read ONCE: the Graph attachment and the bytes it carries, so the deliverable guard
+// (deliverables/guard.DELIVERABLE_GUARD_RULE) decides exactly the bytes that are sent.
+function readFileAttachments(filePaths) {
   if (!filePaths || !Array.isArray(filePaths) || filePaths.length === 0) return [];
   return filePaths.map(fp => {
     const resolved = path.resolve(fp);
@@ -55,12 +62,51 @@ function buildFileAttachments(filePaths) {
     const ext = path.extname(resolved).toLowerCase();
     const content = fs.readFileSync(resolved);
     return {
-      '@odata.type': '#microsoft.graph.fileAttachment',
       name: path.basename(resolved),
-      contentType: MIME_MAP[ext] || 'application/octet-stream',
-      contentBytes: content.toString('base64')
+      data: content,
+      attachment: {
+        '@odata.type': '#microsoft.graph.fileAttachment',
+        name: path.basename(resolved),
+        contentType: MIME_MAP[ext] || 'application/octet-stream',
+        contentBytes: content.toString('base64')
+      }
     };
   });
+}
+
+const guardDocuments = read => read.map(({ name, data }) => ({ name, data }));
+
+const DRAFT_ATTACHMENT_PAGES = 20;
+
+// A draft's attachments as Graph holds them (the bytes send_draft sends), for the deliverable guard. An item or
+// reference attachment carries no bytes to decide, so it is refused by name (fail closed).
+async function draftAttachmentDocuments(accessToken, prefix, draftId) {
+  const documents = [];
+  let next = `${prefix}/messages/${draftId}/attachments`;
+  for (let page = 0; next; page += 1) {
+    if (page >= DRAFT_ATTACHMENT_PAGES) {
+      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: draft ${draftId} lists more than ${DRAFT_ATTACHMENT_PAGES} pages of attachments; nothing was sent` };
+    }
+    const response = await callGraphAPI(accessToken, 'GET', next, null, null);
+    for (const attachment of response?.value || []) {
+      const kind = attachment['@odata.type'] || '';
+      if (kind !== '#microsoft.graph.fileAttachment') {
+        return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: ${attachment.name || attachment.id} is a ${kind || 'non-file'} attachment whose bytes cannot be checked for a house deliverable; attach the file itself; nothing was sent` };
+      }
+      let contentBytes = attachment.contentBytes;
+      if (typeof contentBytes !== 'string') {
+        validateId(attachment.id, 'attachmentId');
+        const full = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}/attachments/${attachment.id}`, null, null);
+        contentBytes = full?.contentBytes;
+      }
+      if (typeof contentBytes !== 'string') {
+        return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: Graph returned no content for ${attachment.name || attachment.id}; nothing was sent` };
+      }
+      documents.push({ name: attachment.name || attachment.id, data: Buffer.from(contentBytes, 'base64') });
+    }
+    next = response?.['@odata.nextLink'] || null;
+  }
+  return { documents };
 }
 
 function normalizeEmailAddress(address) {
@@ -730,8 +776,19 @@ async function sendEmail(accessToken, params) {
     }
 
     // Attach files if provided
+    let sentFiles = [];
     if (params.attachments && params.attachments.length > 0) {
-      message.attachments = buildFileAttachments(params.attachments);
+      sentFiles = readFileAttachments(params.attachments);
+      message.attachments = sentFiles.map(read => read.attachment);
+    }
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the bytes in `message.attachments`, before any Graph call.
+    const guardRefusal = await deliverableRefusal({
+      channel: 'mail', operation: 'send', documents: guardDocuments(sentFiles), confirm: params.sendGuardConfirm,
+      body: params.body, recipients: [params.to, params.cc, params.bcc], purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
     }
 
     // HOUSE-OFFICE-MCP-SEND-ONCE-20261119: a keyed send (policy.send_once) goes out exactly once: the sent ledger or
@@ -905,10 +962,21 @@ async function replyToEmail(accessToken, params) {
     }
 
     const prefix = config.getMailboxPrefix(params.mailbox);
-    const fileAttachments = params.attachments && params.attachments.length > 0
-      ? buildFileAttachments(params.attachments)
+    const sentFiles = params.attachments && params.attachments.length > 0
+      ? readFileAttachments(params.attachments)
       : [];
+    const fileAttachments = sentFiles.map(read => read.attachment);
     const hasAttachments = fileAttachments.length > 0;
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the bytes in `fileAttachments`, before any Graph write.
+    const guardRefusal = await deliverableRefusal({
+      channel: 'mail', operation: 'reply', documents: guardDocuments(sentFiles), confirm: params.sendGuardConfirm,
+      body: params.body, recipients: () => replyGateRecipients(accessToken, prefix, params),
+      purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
 
     try {
       // If attachments are provided, use createReply -> addAttachments -> send
@@ -1486,9 +1554,24 @@ async function sendDraft(accessToken, params) {
       return { content: [{ type: "text", text: gateRefusal }] };
     }
 
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the draft's attachments as Graph holds them, before it is sent.
+    const prefix = config.getMailboxPrefix(mailbox);
+    const draftFiles = await draftAttachmentDocuments(accessToken, prefix, draftId);
+    const guardRefusal = draftFiles.refusal || await deliverableRefusal({
+      channel: 'mail', operation: 'send_draft', documents: draftFiles.documents, confirm: params.sendGuardConfirm,
+      body: null, purpose: params.controlPurpose,
+      recipients: async () => {
+        const draft = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
+          { $select: 'toRecipients,ccRecipients,bccRecipients' });
+        return [draft.toRecipients, draft.ccRecipients, draft.bccRecipients];
+      }
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
+
     // HOUSE-OFFICE-MCP-KEYED-SEND-COVERS-SENT-DRAFT-20261120: a keyed dispatch sending its draft goes out exactly once,
     // as a keyed `mail send` does: the sent ledger or Sent Items already holding the key answers "already sent".
-    const prefix = config.getMailboxPrefix(mailbox);
     const once = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
     let stampRejection = null;
     let ledgerError = null;
@@ -1757,6 +1840,8 @@ const emailTools = [
           description: "Local file paths to attach (for send/reply/draft/update_draft). Files must be < 3 MB each. On update_draft these are added to the existing draft, not replaced."
         },
         draftId: { type: "string", description: "Draft ID (for update_draft, send_draft)" },
+        sendGuardConfirm: { type: "string", description: "The send_guard confirm token (send/reply/send_draft): required when an attachment is a house-numbered deliverable; its preview receipt must record exactly these attachments, recipients and (send/reply) this body" },
+        controlPurpose: { type: "string", enum: ["review", "issue"], description: "The purpose the attachments are checked at (send/reply/send_draft; default issue, as send_guard --control-purpose)" },
         // Search parameters
         query: { type: "string", description: "Search text or KQL syntax (for search)" },
         from: { type: "string", description: "Filter by sender email (for search)" },

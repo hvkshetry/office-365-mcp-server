@@ -12,6 +12,7 @@ const fs = require('fs');
 const nodePath = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { deliverableRefusal } = require('../deliverables/guard');
 
 /**
  * Build the correct Graph API endpoint for a drive item.
@@ -262,7 +263,8 @@ async function uploadFile(accessToken, params) {
     parentPath = '/',
     parentId,
     driveId,
-    conflictBehavior = 'rename' // rename, replace, fail
+    conflictBehavior = 'rename', // rename, replace, fail
+    controlPurpose
   } = params;
   
   const hasTextContent = typeof content === 'string' && content.length > 0;
@@ -284,7 +286,8 @@ async function uploadFile(accessToken, params) {
     };
   }
 
-  let uploadContent = content;
+  // One buffer: the bytes the deliverable guard decides are the bytes Graph receives (a string goes as UTF-8).
+  let uploadContent = hasTextContent ? Buffer.from(content, 'utf8') : null;
   if (hasBase64Content) {
     if (contentBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(contentBase64)) {
       return { content: [{ type: "text", text: "contentBase64 must be strict RFC 4648 base64" }] };
@@ -295,6 +298,14 @@ async function uploadFile(accessToken, params) {
     }
   }
   
+  // deliverables/guard.DELIVERABLE_GUARD_RULE: the upload's bytes under the name they are filed with, before the PUT.
+  const guardRefusal = await deliverableRefusal({
+    channel: 'files', operation: 'upload', documents: [{ name: fileName, data: uploadContent }], purpose: controlPurpose
+  });
+  if (guardRefusal) {
+    return { content: [{ type: "text", text: guardRefusal }] };
+  }
+
   // Path-addressed upload: the base is either "<root>" or "<root>:/a/b:", and the filename is
   // appended inside the same path segment in each case, which the two shapes spell differently.
   const parentBase = driveParentPathEndpoint(parentPath, driveId);
@@ -883,6 +894,7 @@ const filesTools = [
         contentBase64: { type: "string", description: "Strict RFC 4648 base64 for binary file content; mutually exclusive with content" },
         parentPath: { type: "string", description: "Parent folder path" },
         parentId: { type: "string", description: "Parent folder ID" },
+        controlPurpose: { type: "string", enum: ["review", "issue"], description: "The purpose an upload is checked at for a house deliverable (default issue, as upload_to_sharepoint)" },
         conflictBehavior: { 
           type: "string", 
           enum: ["rename", "replace", "fail"],

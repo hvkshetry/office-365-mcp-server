@@ -291,6 +291,12 @@ For Windows background operation:
 - **Client Secrets**: Rotate regularly and use Azure Key Vault in production
 - **Local Paths**: Use environment variables instead of hardcoding paths
 - **Graceful Shutdown**: Proper SIGTERM/SIGINT handling for clean process termination
+- **House deliverables** (`deliverables/guard.js` `DELIVERABLE_GUARD_RULE`): `mail` send / reply / send_draft and `files`
+  upload decide the exact bytes they send with the PuranOS monorepo's `deliverable_provenance` check (loaded by path by
+  `deliverables/outward_check.py`; `OFFICE_MCP_PURANOS_ROOT` names the checkout, default the one this server sits in;
+  `OFFICE_MCP_PYTHON` the interpreter, default `python3`). A house-numbered attachment needs its build receipt and, on
+  mail, `sendGuardConfirm`: the send_guard token whose preview receipt binds these attachments, recipients and body.
+  Mail with no attachment is not checked; a checker that is absent or fails refuses the send (fail closed).
 
 ## Contributing
 
