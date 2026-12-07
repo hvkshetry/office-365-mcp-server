@@ -88,7 +88,8 @@ describe('a keyed email written as a draft and then sent', () => {
     mocks = loadMailWithMocks(policy);
     mocks.callGraphAPI.mockResolvedValueOnce({ value: [] }).mockResolvedValueOnce({}).mockResolvedValueOnce({});
     const sent = await mocks.mail(sendDraftArgs());
-    expect(mocks.callGraphAPI.mock.calls.map(call => call[1])).toEqual(['GET', 'PATCH', 'POST']);
+    // the Sent Items query, the stamp, the deliverable guard's two reads of the draft (as held, then its version), the send
+    expect(mocks.callGraphAPI.mock.calls.map(call => call[1])).toEqual(['GET', 'PATCH', 'GET', 'GET', 'POST']);
     expect(stamps(mocks.callGraphAPI)[0].slice(2, 4)).toEqual([`${PREFIX}/messages/draft-1`, sendOnce.draftStampPatch(KEY)]);
     expect(sends(mocks.callGraphAPI)).toHaveLength(1);
     expect(said(sent)).toContain('Draft sent successfully');
@@ -191,7 +192,9 @@ describe('a keyed email written as a draft and then sent', () => {
     for (const status of [503, 504]) {
       const { policy, ledger } = keyedPolicy();
       let mocks = loadMailWithMocks(policy);
-      mocks.callGraphAPI.mockResolvedValueOnce({ value: [] }).mockResolvedValueOnce({}).mockRejectedValueOnce(unconfirmed(status));
+      mocks.callGraphAPI.mockResolvedValueOnce({ value: [] }).mockResolvedValueOnce({})
+        .mockResolvedValueOnce({}).mockResolvedValueOnce({})            // the deliverable guard's reads of the draft
+        .mockRejectedValueOnce(unconfirmed(status));
       const first = await mocks.mail(sendDraftArgs());
       expect(sends(mocks.callGraphAPI)).toHaveLength(1);
       expect(said(first)).toMatch(/^Draft send UNCONFIRMED: /);
@@ -226,7 +229,7 @@ describe('a keyed email written as a draft and then sent', () => {
     expect(mocks.recordSideEffect.mock.calls[0][3]).not.toHaveProperty('send_key');
     mocks.callGraphAPI.mockResolvedValueOnce({});
     await mocks.mail(sendDraftArgs());
-    expect(mocks.callGraphAPI).toHaveBeenCalledTimes(2);
+    expect(mocks.callGraphAPI).toHaveBeenCalledTimes(4);             // the draft, its two guard reads, its send
     expect(stamps(mocks.callGraphAPI)).toHaveLength(0);
     expect(mocks.recordSideEffect).toHaveBeenLastCalledWith('mail.send_draft', 'success', MAILBOX, { draftId: 'draft-1' });
   });

@@ -14,7 +14,15 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { afterAll, afterEach, beforeAll, describe, expect, it } = require('@jest/globals');
 
-const REAL_ROOT = process.env.OFFICE_MCP_TEST_PURANOS_ROOT || path.resolve(__dirname, '..', '..', '..');
+// The monorepo holding this server's checkout (<monorepo>/servers/office-mcp): from git's common directory, so a linked
+// worktree of office-mcp finds it too; OFFICE_MCP_TEST_PURANOS_ROOT overrides.
+function realRoot() {
+  if (process.env.OFFICE_MCP_TEST_PURANOS_ROOT) return process.env.OFFICE_MCP_TEST_PURANOS_ROOT;
+  const common = spawnSync('git', ['-C', __dirname, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' });
+  const checkout = common.status === 0 ? path.dirname(common.stdout.trim()) : path.resolve(__dirname, '..');
+  return path.resolve(checkout, '..', '..');
+}
+const REAL_ROOT = realRoot();
 const PROVENANCE = 'libs/engineering-utils/src/engineering_utils/house_standards/deliverable_provenance.py';
 const CONTROL_GATE = 'libs/engineering-utils/src/engineering_utils/house_standards/control_document_gate.py';
 const SEND_GUARD = 'skills/whatsapp-send/scripts/send_guard.py';
@@ -35,6 +43,8 @@ def check_documents(documents, *, purpose="review", root_sha256=None, bep_run_id
             results.append({"file": str(path), "status": "pass" if ids else "not_numbered", "identities": ids,
                             "receipt": "stub" if ids else None})
     return {"documents": results, "refusals": refusals}
+def house_identities(text):
+    return ["PR/CH2O/PR/1007"] if "CH2O" in str(text) else []
 def outward_refusals(documents, *, purpose="review", bundles=(), project_ref=None):
     return check_documents(list(documents))["refusals"]
 `;
@@ -94,7 +104,9 @@ function load(root, graph = {}) {
   process.env.OFFICE_MCP_PURANOS_ROOT = root;
   process.env.SEND_GUARD_STATE_DIR = stateDir;
   const callGraphAPI = jest.fn(async (token, method, endpoint) => {
-    if (graph[`${method} ${endpoint}`]) return graph[`${method} ${endpoint}`];
+    const answer = graph[`${method} ${endpoint}`];
+    if (typeof answer === 'function') return answer();
+    if (answer) return answer;
     if (method === 'POST' && /\/createReply(All)?$/.test(endpoint)) return { id: 'reply-draft-1' };
     return { id: 'uploaded-1', name: 'x', size: 10 };
   });
@@ -155,6 +167,15 @@ describe('fail closed and no-attachment mail', () => {
     expect(await office.mail(sendArgs())).toBe('Email sent successfully!');
   });
 
+  it('refuses an upload whose target could file the bytes under another name than the one checked', async () => {
+    const office = load(path.join(tmp, 'nowhere'));
+    expect(await office.files({ operation: 'upload', fileName: 'notes.txt', content: 'x',
+      parentPath: '/me/drive/root:/PR-CH2O-PR-1007.txt:/content#' })).toMatch(/^OFFICE_UPLOAD_TARGET_AMBIGUOUS: parentPath/);
+    expect(await office.files({ operation: 'upload', fileName: 'a/PR-CH2O-PR-1007.txt', content: 'x' }))
+      .toMatch(/^OFFICE_UPLOAD_TARGET_AMBIGUOUS: fileName/);
+    expect(office.transmits()).toHaveLength(0);
+  });
+
   it('refuses an attachment send when the checker is absent or cannot start', async () => {
     const plain = write('absent/notes.txt', 'notes\n');
     let office = load(path.join(tmp, 'nowhere'));
@@ -187,27 +208,47 @@ describeReal('a deliverable mail and its send_guard token', () => {
     expect(office.transmits()).toHaveLength(1);
   });
 
-  it('a reply reaches only previewed recipients, and a draft goes only with the bytes Graph holds as previewed', async () => {
-    const file = write(`draft/${DELIVERABLE}`, 'balance for the draft\n');
+  it('a reply is checked as Graph holds its draft; send_draft never sends a deliverable and re-reads the draft before sending', async () => {
+    const file = write(`draft/${DELIVERABLE}`, 'balance for the reply\n');
     const confirm = preview({ to: [CLIENT, OWNER], body: BODY, attachments: [file] });
-    const bytes = fs.readFileSync(file).toString('base64');
-    const draftAttachments = contentBytes => ({ value: [{ '@odata.type': '#microsoft.graph.fileAttachment', id: 'att-1', name: DELIVERABLE, contentBytes }] });
+    const held = (name, data, extra = {}) => ({ '@odata.type': '#microsoft.graph.fileAttachment', id: `att-${name}`, name,
+      contentBytes: Buffer.from(data).toString('base64'), ...extra });
+    const logo = held('image001.png', 'png bytes', { isInline: true });
     const thread = { from: { emailAddress: { address: CLIENT } }, sender: { emailAddress: { address: CLIENT } },
       replyTo: [], toRecipients: [{ emailAddress: { address: 'me@example.org' } }], ccRecipients: [{ emailAddress: { address: OWNER } }] };
-    const recipients = { toRecipients: [{ emailAddress: { address: CLIENT } }], ccRecipients: [], bccRecipients: [] };
-    let office = load(fixtureRoot, {
+    let version = 0;
+    const office = load(fixtureRoot, {
       'GET me/messages/msg-1': thread, 'GET me': { mail: 'me@example.org' },
-      'GET me/messages/draft-1/attachments': draftAttachments(bytes), 'GET me/messages/draft-1': recipients,
-      'GET me/messages/draft-2/attachments': draftAttachments(Buffer.from('other bytes\n').toString('base64')),
-      'GET me/messages/draft-2': recipients,
-      'GET me/messages/draft-3/attachments': { value: [{ '@odata.type': '#microsoft.graph.referenceAttachment', id: 'att-9', name: 'link.docx' }] }
+      // the reply draft as Graph holds it: our attachment and the thread's inline logo
+      'GET me/messages/reply-draft-1': { changeKey: 'r1', attachments: [held(DELIVERABLE, fs.readFileSync(file)), logo] },
+      'GET me/messages/draft-1': { changeKey: 'd1', attachments: [held(DELIVERABLE, fs.readFileSync(file))] },
+      'GET me/messages/draft-2': { changeKey: 'd2', attachments: [held('notes.txt', 'notes'), logo] },
+      'GET me/messages/draft-3': { changeKey: 'd3', attachments: [{ '@odata.type': '#microsoft.graph.referenceAttachment', id: 'r', name: 'PR-CH2O-PR-1007-link.docx' }] },
+      'GET me/messages/draft-4': () => ({ changeKey: `d4-${(version += 1)}`, attachments: [] }),
+      'GET me/messages/draft-5': { changeKey: 'd5', attachments: [{ '@odata.type': '#microsoft.graph.itemAttachment', id: 'i', name: 'Forwarded mail' }] }
     });
     expect(await office.mail({ operation: 'reply', emailId: 'msg-1', replyAll: true, body: BODY, attachments: [file], sendGuardConfirm: confirm }))
       .toMatch(/^Reply sent successfully with 1 attachment/);
-    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-1', sendGuardConfirm: confirm })).toMatch(/^Draft sent successfully/);
-    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-2', sendGuardConfirm: confirm }))
-      .toMatch(/SEND_CONTENT_MOVED_SINCE_PREVIEW/);
-    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-3' })).toMatch(/^OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: link.docx/);
-    expect(office.transmits().map(([, , e]) => e)).toEqual(['me/messages/reply-draft-1/send', 'me/messages/draft-1/send']);
+    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-1', sendGuardConfirm: confirm }))
+      .toMatch(/OFFICE_SEND_DRAFT_DELIVERABLE: .*PR-CH2O-PR-1007/);
+    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-2' })).toMatch(/^Draft sent successfully/);
+    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-3' })).toMatch(/OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: PR-CH2O-PR-1007-link.docx is a link/);
+    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-4' })).toMatch(/^OFFICE_DRAFT_CHANGED_DURING_CHECK: draft draft-4/);
+    expect(await office.mail({ operation: 'send_draft', draftId: 'draft-5' })).toMatch(/^OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: Forwarded mail/);
+    expect(office.transmits().map(([, , e]) => e)).toEqual(['me/messages/reply-draft-1/send', 'me/messages/draft-2/send']);
+  });
+
+  it('a reply whose thread carried a deliverable inline is refused and its draft deleted', async () => {
+    const notes = write('inherit/notes.txt', 'notes\n');
+    const office = load(fixtureRoot, {
+      'GET me/messages/reply-draft-1': { changeKey: 'r1', attachments: [
+        { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a1', name: 'notes.txt', contentBytes: fs.readFileSync(notes).toString('base64') },
+        { '@odata.type': '#microsoft.graph.fileAttachment', id: 'a2', name: 'PR-CH2O-PR-1007-diagram.png', isInline: true, contentBytes: Buffer.from('png').toString('base64') }] }
+    });
+    expect(await office.mail({ operation: 'reply', emailId: 'msg-1', body: BODY, attachments: [notes] }))
+      .toMatch(/OFFICE_INHERITED_DELIVERABLE: PR-CH2O-PR-1007-diagram.png came with the thread.*the reply draft reply-draft-1 was deleted/);
+    expect(office.transmits()).toHaveLength(0);
+    expect(office.callGraphAPI.mock.calls.some(([, m, e]) => m === 'DELETE' && e === 'me/messages/reply-draft-1')).toBe(true);
   });
 });
+

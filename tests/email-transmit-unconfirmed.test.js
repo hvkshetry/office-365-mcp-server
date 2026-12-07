@@ -61,9 +61,12 @@ function said(result) {
 describe('a draft send whose outcome is unknown', () => {
   it.each([503, 504])('send_draft answered %i: asked of Graph once, reported unconfirmed, audited as such', async status => {
     const { mail, callGraphAPI, recordSideEffect } = loadMailWithMocks();
-    callGraphAPI.mockRejectedValueOnce(unconfirmed('sendDraft', status));
+    callGraphAPI
+      .mockResolvedValueOnce({})                                      // the draft as Graph holds it (deliverable guard)
+      .mockResolvedValueOnce({})                                      // its version, read again before the send
+      .mockRejectedValueOnce(unconfirmed('sendDraft', status));
     const result = await mail({ operation: 'send_draft', draftId: 'draft-7', mailbox: MAILBOX });
-    expect(callGraphAPI).toHaveBeenCalledTimes(1);
+    expect(callGraphAPI).toHaveBeenCalledTimes(3);
     expect(posts(callGraphAPI, '/messages/draft-7/send')).toHaveLength(1);
     expect(said(result)).toMatch(/^Draft send UNCONFIRMED: /);
     expect(said(result)).toContain(`the send of the draft was answered with HTTP ${status}`);
@@ -110,10 +113,11 @@ describe('a reply whose outcome is unknown', () => {
     callGraphAPI
       .mockResolvedValueOnce({ id: 'draft-9' })                       // createReply
       .mockResolvedValueOnce({})                                      // the attachment
+      .mockResolvedValueOnce({})                                      // the reply draft as Graph holds it (deliverable guard)
       .mockRejectedValueOnce(unconfirmed('sendDraft', 503));          // the draft's send
     const result = await mail({ operation: 'reply', emailId: 'message-1', body: '<p>See attached.</p>',
                                 mailbox: MAILBOX, attachments: [file] });
-    expect(callGraphAPI).toHaveBeenCalledTimes(3);
+    expect(callGraphAPI).toHaveBeenCalledTimes(4);
     expect(posts(callGraphAPI, '/createReply')).toHaveLength(1);      // one draft, never a second
     expect(posts(callGraphAPI, '/messages/draft-9/send')).toHaveLength(1);
     expect(said(result)).toMatch(/^Email reply UNCONFIRMED: /);

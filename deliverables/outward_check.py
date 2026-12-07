@@ -10,7 +10,9 @@ the command line (stdlib only, so nothing is vendored or copied here); an absent
 Usage: ``python3 -I outward_check.py <monorepo root>``, one JSON request on stdin::
 
     {"channel": "mail" | "files", "operation": "...", "purpose": "review" | "issue",
-     "documents": [{"name": "<the name it leaves with>", "b64": "<its bytes>"}],
+     "documents": [{"name": "<the name it leaves with>", "b64": "<its bytes>", "path": "<its absolute local path>",
+                    "inherited": true (an inline attachment Graph carried over from the thread),
+                    "reference": true (a link attachment: no bytes, decided by its name)}],
      "confirm": "<send_guard token>" | null, "body": "<the mail body sent>" | null, "recipients": ["..."]}
 
 prints one JSON verdict ``{"ok", "refusals", "deliverable", "documents"}`` and exits 0 (1 when refused)."""
@@ -37,6 +39,9 @@ CONFIRM_REQUIRED = "OFFICE_SEND_GUARD_CONFIRM_REQUIRED"
 RECEIPT_MISSING = "OFFICE_SEND_GUARD_RECEIPT_MISSING"
 RECEIPT_INVALID = "OFFICE_SEND_GUARD_RECEIPT_INVALID"
 RECIPIENT_NOT_PREVIEWED = "OFFICE_SEND_GUARD_RECIPIENT_NOT_PREVIEWED"
+INHERITED_DELIVERABLE = "OFFICE_INHERITED_DELIVERABLE"
+SEND_DRAFT_DELIVERABLE = "OFFICE_SEND_DRAFT_DELIVERABLE"
+REFERENCE_NUMBERED = "OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE"
 TOKEN_MISMATCH = "OFFICE_SEND_GUARD_TOKEN_MISMATCH"
 #: send_guard's own code for bytes that moved after the preview (send_guard.SEND_CONTENT_MOVED).
 CONTENT_MOVED = "SEND_CONTENT_MOVED_SINCE_PREVIEW"
@@ -73,18 +78,20 @@ def _bundles(records) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def is_deliverable(report: dict) -> bool:
-    """A document (or archive member) declaring a house identity or carrying a build receipt, or one a kind gate took
-    as its own (a /control-narrative bundle or member): what the send_guard token must then bind."""
+def deliverable_files(report: dict) -> set[str]:
+    """The top-level documents (their display path) that are, or hold at any depth, a document declaring a house
+    identity or carrying a build receipt, or that a kind gate took as its own (a /control-narrative bundle or member):
+    what the send_guard token must then bind."""
+    out: set[str] = set()
     for record in report.get("documents") or ():
         if record.get("identities") or record.get("receipt"):
-            return True
+            out.add(str(record.get("file")).split("!", 1)[0])
         for gated in ((record.get("report") or {}).get("documents") or ()) if "kind_gate" in record else ():
-            if gated.get("status") in ("bundle", "bundle_member"):
-                return True
-            if any(m.get("status") in ("bundle", "bundle_member") for m in gated.get("members") or ()):
-                return True
-    return False
+            members = gated.get("members") or ()
+            if gated.get("status") in ("bundle", "bundle_member") \
+                    or any(m.get("status") in ("bundle", "bundle_member") for m in members):
+                out.add(str(gated.get("path") or gated.get("file")).split("!", 1)[0])
+    return out
 
 
 def _summary(report: dict) -> list[dict]:
@@ -143,22 +150,41 @@ def decide(root: Path, request: dict) -> dict:
     purpose = request.get("purpose") or "issue"
     if purpose not in PURPOSES:
         raise Refused(f"{GATE_UNAVAILABLE}: controlPurpose must be one of {PURPOSES}, not {purpose!r}")
-    documents = []
-    for doc in request.get("documents") or ():
+    documents, references = [], []
+    for index, doc in enumerate(request.get("documents") or ()):
         name = str(doc.get("name") or "")
-        if not name or "/" in name or name in (".", ".."):
+        if not name or "/" in name or "\\" in name or name in (".", ".."):
             raise Refused(f"{GATE_UNAVAILABLE}: a document without a usable file name ({name!r})")
-        documents.append((name, base64.b64decode(doc.get("b64") or "", validate=True)))
-    if not documents:
+        if doc.get("reference"):
+            references.append(name)
+            continue
+        inherited = bool(doc.get("inherited"))
+        local = doc.get("path")
+        if local is not None and (inherited or not isinstance(local, str) or not Path(local).is_absolute()
+                                  or Path(local).name != name):
+            raise Refused(f"{GATE_UNAVAILABLE}: {name}: its local path {local!r} is not an absolute path of that name")
+        # an inherited attachment is shown by its place in the reply (two inline images are often both image001.png)
+        display = Path(local) if local else Path(f"inline-{index}") / name if inherited else Path(name)
+        documents.append({"name": name, "display": display, "inherited": inherited,
+                          "data": base64.b64decode(doc.get("b64") or "", validate=True)})
+    if not documents and not references:
         return {"ok": True, "refusals": [], "deliverable": False, "documents": []}
-    names = [n for n, _ in documents]
+    own = [d for d in documents if not d["inherited"]]
+    names = [d["name"] for d in own]
     if len(set(names)) != len(names):
-        raise Refused(f"SEND_ATTACHMENT_NAME_REPEATED: two documents are named "
+        raise Refused(f"SEND_ATTACHMENT_NAME_REPEATED: two attachments are named "
                       f"{sorted({n for n in names if names.count(n) > 1})}")
     prov = load(root, PROVENANCE_RELPATH, PROVENANCE_MODULE)
     if prov is None:
         raise Refused(f"{GATE_UNAVAILABLE}: {root / PROVENANCE_RELPATH} is not in the monorepo checkout; nothing "
                       "leaves unchecked")
+    numbered_links = [f"{REFERENCE_NUMBERED}: {n} is a link attachment declaring {', '.join(ids)}; its bytes are not "
+                      "checked here: attach the receipted file itself" for n in references
+                      if (ids := prov.house_identities(n))]
+    if numbered_links:
+        raise Refused("; ".join(numbered_links))
+    if not documents:
+        return {"ok": True, "refusals": [], "deliverable": False, "documents": []}
     confirm = request.get("confirm") or None
     sg = receipt = None
     if channel == "mail" and confirm is not None:
@@ -170,20 +196,31 @@ def decide(root: Path, request: dict) -> dict:
         receipt = sg.load_receipt(confirm)
     bundles = _bundles(receipt.get("control_documents")) if receipt else []
     project_ref = receipt.get("project_ref") if receipt else None
-    report = prov.check_documents([(Path(n), data, n) for n, data in documents], purpose=purpose, bundles=bundles,
-                                  project_ref=project_ref, every_kind=True)
-    verdict = {"ok": False, "refusals": list(report.get("refusals") or ()), "deliverable": is_deliverable(report),
+    report = prov.check_documents([(d["display"], d["data"], d["name"]) for d in documents], purpose=purpose,
+                                  bundles=bundles, project_ref=project_ref, every_kind=True)
+    tops = deliverable_files(report)
+    verdict = {"ok": False, "refusals": list(report.get("refusals") or ()), "deliverable": bool(tops),
                "documents": _summary(report)}
     if verdict["refusals"]:
         return verdict
-    if channel == "mail" and verdict["deliverable"]:
-        numbered = [r["file"] for r in verdict["documents"] if r["identities"]] or names
-        if confirm is None:
-            raise Refused(f"{CONFIRM_REQUIRED}: {', '.join(numbered)} is a house-numbered deliverable; run send_guard.py "
-                          "preview and confirm on this mail and pass its token as sendGuardConfirm")
-        sent = [(n, hashlib.sha256(data).hexdigest()) for n, data in documents]
-        check_receipt(sg, receipt, confirm=confirm, sent=sent, body=request.get("body"),
-                      recipients=request.get("recipients"))
+    if channel == "mail" and tops:
+        if request.get("operation") == "send_draft":
+            raise Refused(f"{SEND_DRAFT_DELIVERABLE}: the draft carries a house-numbered deliverable "
+                          f"({', '.join(sorted(Path(t).name for t in tops))}); a draft's body is not the text office-mcp "
+                          "holds, so no send_guard token binds it: send it with mail send or reply and sendGuardConfirm")
+        inherited = sorted(d["name"] for d in documents if d["inherited"] and str(d["display"]) in tops)
+        if inherited:
+            raise Refused(f"{INHERITED_DELIVERABLE}: {', '.join(inherited)} came with the thread into this reply and is a "
+                          "house-numbered deliverable; attach it yourself under a send_guard token, or reply without "
+                          "attachments")
+        numbered = sorted(d["name"] for d in own if str(d["display"]) in tops)
+        if numbered:
+            if confirm is None:
+                raise Refused(f"{CONFIRM_REQUIRED}: {', '.join(numbered)} is a house-numbered deliverable; run "
+                              "send_guard.py preview and confirm on this mail and pass its token as sendGuardConfirm")
+            sent = [(d["name"], hashlib.sha256(d["data"]).hexdigest()) for d in own]
+            check_receipt(sg, receipt, confirm=confirm, sent=sent, body=request.get("body"),
+                          recipients=request.get("recipients"))
     verdict["ok"] = True
     return verdict
 

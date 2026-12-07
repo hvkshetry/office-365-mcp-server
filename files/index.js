@@ -299,6 +299,14 @@ async function uploadFile(accessToken, params) {
   }
   
   // deliverables/guard.DELIVERABLE_GUARD_RULE: the upload's bytes under the name they are filed with, before the PUT.
+  // The name checked must be the name filed: a path separator in fileName, or a query, fragment or /content in a
+  // raw-endpoint parentPath, could file the bytes under another name than the one checked.
+  if (/[\/\\]/.test(fileName) || /[\u0000-\u001f]/.test(fileName)) {
+    return { content: [{ type: "text", text: `OFFICE_UPLOAD_TARGET_AMBIGUOUS: fileName ${JSON.stringify(fileName)} carries a path separator or control character; name the file alone and put its folder in parentPath; nothing was uploaded` }] };
+  }
+  if (typeof parentPath === 'string' && (/[?#]/.test(parentPath) || /\/content\b/i.test(parentPath))) {
+    return { content: [{ type: "text", text: `OFFICE_UPLOAD_TARGET_AMBIGUOUS: parentPath ${JSON.stringify(parentPath)} carries a query, fragment or /content, so the file could be filed under another name than fileName; give the folder only; nothing was uploaded` }] };
+  }
   const guardRefusal = await deliverableRefusal({
     channel: 'files', operation: 'upload', documents: [{ name: fileName, data: uploadContent }], purpose: controlPurpose
   });

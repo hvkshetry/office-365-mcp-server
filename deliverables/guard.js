@@ -14,15 +14,20 @@ const path = require('path');
 const RULING_ID = 'HOUSE-DELIVERABLES-ONLY-THROUGH-GOVERNING-COMMAND-20261207';
 const DELIVERABLE_GUARD_RULE = (
   `deliverables/guard.DELIVERABLE_GUARD_RULE (${RULING_ID}; owner 2026-12-07): before mail send, reply and send_draft `
-  + 'and before files upload, office-mcp decides the exact bytes it is about to send (each mail attachment read once '
-  + 'and sent from that buffer; a draft\'s attachments as Graph holds them; an upload\'s content under its fileName) '
-  + 'with the monorepo\'s house_standards.deliverable_provenance check_documents, every kind gate on every document '
-  + '(its OUTWARD_RULE), loaded by path through deliverables/outward_check.py; any refusal stops the call by name '
-  + 'before any Graph write. A mail carrying a house-numbered deliverable also needs its send_guard confirm token '
+  + 'transmit and before a files upload, office-mcp decides the exact bytes it is about to send with the monorepo\'s '
+  + 'house_standards.deliverable_provenance check_documents, every kind gate on every document (its OUTWARD_RULE), '
+  + 'loaded by path through deliverables/outward_check.py: each local attachment read once, sent from that buffer and '
+  + 'checked by its real path (so a /control-narrative bundle\'s receipts resolve); a reply with attachments as Graph '
+  + 'holds its draft, inline attachments carried over from the thread included (none may be a house deliverable); a '
+  + 'send_draft\'s attachments as Graph holds them, its version read again before the send (a draft carrying a house '
+  + 'deliverable is refused: no token binds a draft\'s body); an upload\'s content under its fileName, its target '
+  + 'refused when parentPath carries a query, fragment or /content. A link (reference) attachment is decided by its '
+  + 'name; an attached Outlook item is refused. Any refusal stops the call by name before the transmit (a reply draft '
+  + 'refused is deleted). Mail with a house-numbered attachment of its own needs its send_guard confirm token '
   + '(sendGuardConfirm), whose preview receipt must record exactly these attachment names and sha256 and every '
-  + 'recipient, and, for send and reply, recompute to that token from this body; mail with no attachment, and mail '
-  + 'whose attachments the checker finds unnumbered, need no token. A checker that is absent, fails or does not '
-  + 'answer in time refuses (fail closed)');
+  + 'recipient, and recompute to that token from this body; mail with no attachment is not checked, and mail whose '
+  + 'attachments the checker finds unnumbered needs no token. A checker that is absent, fails or does not answer in '
+  + 'time refuses (fail closed)');
 const GATE_UNAVAILABLE = 'OFFICE_DELIVERABLE_GATE_UNAVAILABLE';
 const REFUSED = 'OFFICE_DELIVERABLE_GUARD_REFUSED';
 const CHECK_TIMEOUT_MS = 120000;
@@ -91,7 +96,8 @@ async function deliverableRefusal({ channel, operation, documents, confirm = nul
   if (!Array.isArray(documents) || documents.length === 0) return null;
   let reached = recipients;
   try {
-    if (typeof recipients === 'function') reached = await recipients();
+    // only a token check reads the recipients (a reply's are Graph reads): none is made without a token
+    if (typeof recipients === 'function') reached = confirm ? await recipients() : [];
   } catch (error) {
     return `${REFUSED} (${channel} ${operation}): ${GATE_UNAVAILABLE}: the recipients could not be read `
       + `(${error.message}); nothing was sent`;
@@ -107,7 +113,12 @@ async function deliverableRefusal({ channel, operation, documents, confirm = nul
     body: typeof body === 'string' ? body : null,
     recipients: (reached || []).flat(Infinity).filter(Boolean).map(r => (typeof r === 'string' ? r
       : r && r.emailAddress ? r.emailAddress.address : null)).filter(Boolean),
-    documents: documents.map(doc => ({ name: doc.name, b64: Buffer.from(doc.data).toString('base64') }))
+    documents: documents.map(doc => (doc.reference ? { name: doc.name, reference: true } : {
+      name: doc.name,
+      b64: Buffer.from(doc.data).toString('base64'),
+      ...(doc.path ? { path: doc.path } : {}),
+      ...(doc.inherited ? { inherited: true } : {})
+    }))
   };
   const verdict = await runShim(request);
   if (verdict.ok) return null;

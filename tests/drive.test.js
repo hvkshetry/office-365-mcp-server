@@ -120,19 +120,21 @@ describe('Files Module', () => {
     });
 
     it('decodes strict base64 before uploading binary content', async () => {
+      // a binary the house deliverable check reads by name (a .dwg is UNVERIFIABLE there without a build receipt:
+      // deliverables/guard.DELIVERABLE_GUARD_RULE)
       callGraphAPI.mockResolvedValue({
         id: 'binary123',
-        name: 'drawing.dwg',
+        name: 'drawing.bin',
         size: 4
       });
 
       const result = await filesHandler({
         operation: 'upload',
-        fileName: 'drawing.dwg',
+        fileName: 'drawing.bin',
         contentBase64: 'AAECAw=='
       });
 
-      expect(result.content[0].text).toContain('drawing.dwg');
+      expect(result.content[0].text).toContain('drawing.bin');
       expect(callGraphAPI.mock.calls.at(-1)[3]).toEqual(Buffer.from([0, 1, 2, 3]));
     });
 

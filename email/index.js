@@ -63,6 +63,7 @@ function readFileAttachments(filePaths) {
     const content = fs.readFileSync(resolved);
     return {
       name: path.basename(resolved),
+      path: resolved,
       data: content,
       attachment: {
         '@odata.type': '#microsoft.graph.fileAttachment',
@@ -74,39 +75,55 @@ function readFileAttachments(filePaths) {
   });
 }
 
-const guardDocuments = read => read.map(({ name, data }) => ({ name, data }));
+// The guard reads each local file by its real path too, so a /control-narrative bundle's sidecar receipts resolve.
+const guardDocuments = read => read.map(({ name, data, path: filePath }) => ({ name, data, path: filePath }));
 
-const DRAFT_ATTACHMENT_PAGES = 20;
+const draftVersion = draft => `${draft?.changeKey || ''}|${draft?.lastModifiedDateTime || ''}`;
 
-// A draft's attachments as Graph holds them (the bytes send_draft sends), for the deliverable guard. An item or
-// reference attachment carries no bytes to decide, so it is refused by name (fail closed).
-async function draftAttachmentDocuments(accessToken, prefix, draftId) {
+// A draft as Graph holds it -- its version and its attachments, the bytes its send sends -- for the deliverable guard
+// (deliverables/guard.DELIVERABLE_GUARD_RULE). A reference attachment is a link (no bytes travel) and is decided by its
+// name; an item attachment (an attached Outlook item can itself carry files) is refused by name (fail closed).
+async function heldDraft(accessToken, prefix, draftId) {
+  const draft = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
+    { $select: 'changeKey,lastModifiedDateTime', $expand: 'attachments' });
   const documents = [];
-  let next = `${prefix}/messages/${draftId}/attachments`;
-  for (let page = 0; next; page += 1) {
-    if (page >= DRAFT_ATTACHMENT_PAGES) {
-      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: draft ${draftId} lists more than ${DRAFT_ATTACHMENT_PAGES} pages of attachments; nothing was sent` };
+  for (const attachment of draft?.attachments || []) {
+    const kind = attachment['@odata.type'] || '';
+    const name = attachment.name || attachment.id || '(unnamed attachment)';
+    if (kind === '#microsoft.graph.referenceAttachment') {
+      documents.push({ name, reference: true });
+      continue;
     }
-    const response = await callGraphAPI(accessToken, 'GET', next, null, null);
-    for (const attachment of response?.value || []) {
-      const kind = attachment['@odata.type'] || '';
-      if (kind !== '#microsoft.graph.fileAttachment') {
-        return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: ${attachment.name || attachment.id} is a ${kind || 'non-file'} attachment whose bytes cannot be checked for a house deliverable; attach the file itself; nothing was sent` };
-      }
-      let contentBytes = attachment.contentBytes;
-      if (typeof contentBytes !== 'string') {
-        validateId(attachment.id, 'attachmentId');
-        const full = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}/attachments/${attachment.id}`, null, null);
-        contentBytes = full?.contentBytes;
-      }
-      if (typeof contentBytes !== 'string') {
-        return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: Graph returned no content for ${attachment.name || attachment.id}; nothing was sent` };
-      }
-      documents.push({ name: attachment.name || attachment.id, data: Buffer.from(contentBytes, 'base64') });
+    if (kind !== '#microsoft.graph.fileAttachment') {
+      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: ${name} is a ${kind || 'non-file'} attachment (an attached Outlook item can carry files office-mcp cannot read) on draft ${draftId}; attach the file itself; nothing was sent` };
     }
-    next = response?.['@odata.nextLink'] || null;
+    let contentBytes = attachment.contentBytes;
+    if (typeof contentBytes !== 'string') {
+      validateId(attachment.id, 'attachmentId');
+      const full = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}/attachments/${attachment.id}`, null, null);
+      contentBytes = full?.contentBytes;
+    }
+    if (typeof contentBytes !== 'string') {
+      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: Graph returned no content for ${name} on draft ${draftId}; nothing was sent` };
+    }
+    documents.push({ name, data: Buffer.from(contentBytes, 'base64'), inline: attachment.isInline === true });
   }
-  return { documents };
+  return { version: draftVersion(draft), documents };
+}
+
+async function draftVersionNow(accessToken, prefix, draftId) {
+  return draftVersion(await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
+    { $select: 'changeKey,lastModifiedDateTime' }));
+}
+
+// A reply draft the guard refused is removed, so no checked-and-refused draft waits in Drafts to be sent by hand.
+async function discardDraft(accessToken, prefix, draftId) {
+  try {
+    await callGraphAPI(accessToken, 'DELETE', `${prefix}/messages/${draftId}`, null, null);
+    return `the reply draft ${draftId} was deleted`;
+  } catch (error) {
+    return `the reply draft ${draftId} could not be deleted (${error.message}); delete it`;
+  }
 }
 
 function normalizeEmailAddress(address) {
@@ -1001,6 +1018,21 @@ async function replyToEmail(accessToken, params) {
           );
         }
 
+        // DELIVERABLE_GUARD_RULE: the reply as Graph holds it, with any inline attachment it carried over from the
+        // thread (never one of ours: those go under the token; an inherited one may not be a house deliverable).
+        const held = await heldDraft(accessToken, prefix, draft.id);
+        const ownPaths = new Map(sentFiles.map(read => [read.name, read.path]));
+        const heldRefusal = held.refusal || await deliverableRefusal({
+          channel: 'mail', operation: 'reply', confirm: params.sendGuardConfirm, body: params.body,
+          purpose: params.controlPurpose, recipients: () => replyGateRecipients(accessToken, prefix, params),
+          documents: held.documents.map(doc => (doc.reference || doc.inline || !ownPaths.has(doc.name)
+            ? { ...doc, inherited: true } : { ...doc, path: ownPaths.get(doc.name) }))
+        });
+        if (heldRefusal) {
+          const discarded = await discardDraft(accessToken, prefix, draft.id);
+          return { content: [{ type: "text", text: `${heldRefusal}; ${discarded}` }] };
+        }
+
         await sendDraftById(accessToken, prefix, draft.id);
 
         await recordSideEffect('mail.reply', 'success', params.mailbox || null, {
@@ -1554,24 +1586,9 @@ async function sendDraft(accessToken, params) {
       return { content: [{ type: "text", text: gateRefusal }] };
     }
 
-    // deliverables/guard.DELIVERABLE_GUARD_RULE: the draft's attachments as Graph holds them, before it is sent.
-    const prefix = config.getMailboxPrefix(mailbox);
-    const draftFiles = await draftAttachmentDocuments(accessToken, prefix, draftId);
-    const guardRefusal = draftFiles.refusal || await deliverableRefusal({
-      channel: 'mail', operation: 'send_draft', documents: draftFiles.documents, confirm: params.sendGuardConfirm,
-      body: null, purpose: params.controlPurpose,
-      recipients: async () => {
-        const draft = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
-          { $select: 'toRecipients,ccRecipients,bccRecipients' });
-        return [draft.toRecipients, draft.ccRecipients, draft.bccRecipients];
-      }
-    });
-    if (guardRefusal) {
-      return { content: [{ type: "text", text: guardRefusal }] };
-    }
-
     // HOUSE-OFFICE-MCP-KEYED-SEND-COVERS-SENT-DRAFT-20261120: a keyed dispatch sending its draft goes out exactly once,
     // as a keyed `mail send` does: the sent ledger or Sent Items already holding the key answers "already sent".
+    const prefix = config.getMailboxPrefix(mailbox);
     const once = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
     let stampRejection = null;
     let ledgerError = null;
@@ -1595,6 +1612,21 @@ async function sendDraft(accessToken, params) {
         stampRejection = String(error.message || error).slice(0, 300);
         console.error(`[EMAIL] The send key could not be put on draft ${draftId} for ${once.key}; sending it unstamped: ${stampRejection}`);
       }
+    }
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the draft's attachments as Graph holds them. A draft carrying a house
+    // deliverable is refused (its body is not the bytes office-mcp holds, so no token can bind it: send or reply
+    // instead); the draft's version is read again after the check, so a draft changed meanwhile is not sent. After the
+    // send-once answer and its stamp (an already-sent draft reads nothing; the stamp moves the version), before the send.
+    const held = await heldDraft(accessToken, prefix, draftId);
+    const guardRefusal = held.refusal || await deliverableRefusal({
+      channel: 'mail', operation: 'send_draft', documents: held.documents, purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
+    if (await draftVersionNow(accessToken, prefix, draftId) !== held.version) {
+      return { content: [{ type: "text", text: `OFFICE_DRAFT_CHANGED_DURING_CHECK: draft ${draftId} changed while its attachments were checked; nothing was sent; send it again` }] };
     }
 
     await sendDraftById(accessToken, prefix, draftId);
@@ -1840,7 +1872,7 @@ const emailTools = [
           description: "Local file paths to attach (for send/reply/draft/update_draft). Files must be < 3 MB each. On update_draft these are added to the existing draft, not replaced."
         },
         draftId: { type: "string", description: "Draft ID (for update_draft, send_draft)" },
-        sendGuardConfirm: { type: "string", description: "The send_guard confirm token (send/reply/send_draft): required when an attachment is a house-numbered deliverable; its preview receipt must record exactly these attachments, recipients and (send/reply) this body" },
+        sendGuardConfirm: { type: "string", description: "The send_guard confirm token (send/reply): required when an attachment is a house-numbered deliverable; its preview receipt must record exactly these attachments, every recipient and this body. send_draft never sends a house deliverable" },
         controlPurpose: { type: "string", enum: ["review", "issue"], description: "The purpose the attachments are checked at (send/reply/send_draft; default issue, as send_guard --control-purpose)" },
         // Search parameters
         query: { type: "string", description: "Search text or KQL syntax (for search)" },
