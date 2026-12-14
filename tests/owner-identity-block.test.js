@@ -110,3 +110,21 @@ describe('owner-identity block switched off (laptop default)', () => {
     }
   });
 });
+
+describe('links anyone can open (OPEN_LINK_RULE)', () => {
+  const share = more => ['files', { operation: 'share', fileId: 'f', ...more }];
+
+  it.each([[{}], [{ scope: 'anonymous' }], [{ scope: 'Anonymous' }], [{ recipients: [] }], [{ type: 'edit', password: 'p' }]])(
+    'refuses %j where the switch is on, and not where it is off', async (more) => {
+      expect(await loadPolicy({ blocked: '1' }).enforceOfficeToolPolicy(...share(more))).toContain('OPEN_LINK_BLOCKED');
+      expect(await loadPolicy().enforceOfficeToolPolicy(...share(more))).toBeNull();
+    });
+
+  it('lets named people, organization links and other file calls through', async () => {
+    const { enforceOfficeToolPolicy } = loadPolicy({ blocked: '1' });
+    for (const more of [{ recipients: ['a@b.com'] }, { scope: 'organization' }, { scope: 'users' }]) {
+      expect(await enforceOfficeToolPolicy(...share(more))).toBeNull();
+    }
+    expect(await enforceOfficeToolPolicy('files', { operation: 'search', query: 'x', scope: 'anonymous' })).toBeNull();
+  });
+});

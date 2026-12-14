@@ -205,6 +205,19 @@ function ownerIdentityRefusal(toolName, args = {}) {
   return null;
 }
 
+/**
+ * OPEN_LINK_RULE (owner 2026-12-14): the same deployment switch refuses a `files` share that makes a link anyone can
+ * open, which is what `share` does when no scope is named. Named recipients, and links only the organization or the
+ * people already given access can open, pass. Unset, sharing is as before.
+ */
+function openLinkRefusal(toolName, args = {}) {
+  if (!isOwnerIdentityBlocked() || toolName !== 'files' || args?.operation !== 'share') return null;
+  if (args.recipients?.length > 0 || ['organization', 'users'].includes(args.scope)) return null;
+  return `OPEN_LINK_BLOCKED: this share would make a link anyone holding it can open; this deployment `
+    + `(${OWNER_IDENTITY_SWITCH}) refuses it. Pass recipients: ["<address>"] to share with named people, or `
+    + 'scope: "organization" for a link only our own staff can open';
+}
+
 // --------------------------------------------------------------------------
 // Read-only deployment (G3 item 1, 2026-12-05: pe-civil and pe-electrical
 // read mail and SharePoint as evidence and must never write). A deployment
@@ -281,7 +294,7 @@ async function enforceOfficeToolPolicy(toolName, args = {}) {
     });
     return readOnly;
   }
-  const ownerRefusal = ownerIdentityRefusal(toolName, args);
+  const ownerRefusal = ownerIdentityRefusal(toolName, args) || openLinkRefusal(toolName, args);
   if (ownerRefusal) {
     await recordSideEffect(`${toolName}.${args?.operation || 'unknown'}`, 'blocked', args?.mailbox || null, {
       reason: ownerRefusal
