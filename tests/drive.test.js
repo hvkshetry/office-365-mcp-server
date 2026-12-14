@@ -1,5 +1,6 @@
 const { describe, it, expect } = require('@jest/globals');
 const { filesTools } = require('../files');
+process.env.SHAREPOINT_SCAN_INDEX = '/nonexistent'; // not this machine's own index
 const { ensureAuthenticated } = require('../auth');
 const { callGraphAPI } = require('../utils/graph-api');
 const config = require('../config');

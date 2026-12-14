@@ -5,6 +5,7 @@
 
 const { ensureAuthenticated } = require('../auth');
 const { callGraphAPI } = require('../utils/graph-api');
+const { searchScans } = require('./scan-index');
 const config = require('../config');
 const { safeTool } = require('../utils/errors');
 const { validateId } = require('../utils/validate');
@@ -640,10 +641,10 @@ const COMMON_WORDS = new Set(('the a an of for in on at to and or is are was wer
   + 'then must should can could will would there their they we our you your').split(' '));
 
 /**
- * The any-word form of a query: its property filters (filetype:pdf, author:x) still hold, its quotes, brackets, AND and
- * OR are dropped. Null for a single word, and for a query that excludes something: loosened, it would return that.
+ * A query's plain words and its property filters (filetype:pdf, author:x); quotes, brackets, AND and OR are dropped.
+ * Null for a query that excludes something: its words alone would return that.
  */
-function anyWordQuery(query) {
+function queryParts(query) {
   if (/\b(NOT|NEAR|ONEAR|XRANK)\b|(^|[\s(])-["\w]/.test(query)) return null;
   const filters = new Map();
   const rest = query.replace(/\b([A-Za-z]+)(:|[<>]=?|=)\s*("[^"]*"|[^\s()]+)/g, (filter, property) => {
@@ -653,8 +654,24 @@ function anyWordQuery(query) {
   });
   const words = [...new Set(rest.replace(/\b(AND|OR)\b/g, ' ').match(/[\p{L}\p{N}][\p{L}\p{N}_.\-/]*/gu) || [])]
     .filter(word => word.length > 1 && !COMMON_WORDS.has(word.toLowerCase()));
+  return { words, filters };
+}
+
+/** The any-word form of a query, its filters still holding. Null when there are not two words to choose between. */
+function anyWordQuery(query) {
+  const { words, filters } = queryParts(query) || { words: [] };
   if (words.length < 2) return null;
   return [words.map(word => `"${word}"`), ...filters.values()].map(any => `(${any.join(' OR ')})`).join(' AND ');
+}
+
+/** The words to look for in scanned PDFs; none when the query asks for something the scan index cannot honour. */
+function scanWords(query, fileTypes) {
+  const pdf = type => type.toLowerCase().replace(/^\./, '') === 'pdf';
+  if (fileTypes?.length && !fileTypes.some(pdf)) return [];
+  const { words, filters } = queryParts(query) || { words: [], filters: new Map() };
+  const onlyPdf = [...filters].every(([key, values]) => key === 'filetype'
+    && values.some(value => pdf(value.replace(/^[^:=]*[:=]\s*/, '').replace(/"/g, ''))));
+  return onlyPdf ? words : [];
 }
 
 /**
@@ -759,9 +776,13 @@ async function searchFiles(accessToken, params) {
     }
   }
 
-  if (items.length === 0 && looser.length === 0) {
+  const scans = effectiveScope === 'me' ? { files: [], note: '' }
+    : await searchScans(accessToken, scanWords(query, fileTypes),
+      new Set([...items, ...looser].map(item => item.resource.id)), maxResults);
+
+  if (items.length === 0 && looser.length === 0 && scans.files.length === 0) {
     return {
-      content: [{ type: "text", text: `No files found matching your search.${looserNote}` }]
+      content: [{ type: "text", text: `No files found matching your search.${looserNote}${scans.note}` }]
     };
   }
 
@@ -779,6 +800,12 @@ async function searchFiles(accessToken, params) {
    Modified: ${new Date(file.lastModifiedDateTime).toLocaleString()}
    ID: ${file.id}${driveInfo}`;
   };
+  const scanResults = scans.files.length
+    ? `\n\nScanned PDFs holding the words as pictures (read by machine, so check the page before relying on it):\n\n`
+      + scans.files.map(({ file, page, excerpt, copies }, index) =>
+        `${describe({ resource: file }, shown.length + looser.length + index)}
+   Page ${page}: "${excerpt}"${copies > 1 ? `\n   Identical copies: ${copies - 1} more` : ''}`).join('\n\n')
+    : '';
   const results = shown.map(describe).join('\n\n');
   const looserResults = looser.length
     ? `\n\nFiles matching only some of the words (best first; ${shown.length ? 'in addition to the above' : 'no file matches all of them'}):\n\n`
@@ -797,7 +824,7 @@ async function searchFiles(accessToken, params) {
   return {
     content: [{
       type: "text",
-      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${looserResults}${looserNote}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
+      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${looserResults}${looserNote}${scanResults}${scans.note}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
     }]
   };
 }

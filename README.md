@@ -73,7 +73,7 @@ The server uses a consolidated tool design where each Microsoft 365 domain is ex
 | `teams_meeting` | Teams meetings | `create`, `update`, `cancel`, `find`, `list_transcripts`, `get_transcript`, `get_recordings` |
 | `teams_channel` | Teams channels | `list`, `create`, `get`, `update`, `delete`, `send_message`, `list_messages`, `list_members` |
 | `teams_chat` | Teams chat | `list`, `create`, `get`, `send_message`, `list_messages`, `list_members` |
-| `files` | OneDrive/SharePoint | `list`, `get`, `search`, `upload`, `download`, `cleanup_download`, `create_folder`, `delete`, `move`, `copy`, `share` — all operations support cross-drive via `driveId` |
+| `files` | OneDrive/SharePoint | `list`, `get`, `search`, `upload`, `download`, `cleanup_download`, `create_folder`, `delete`, `move`, `copy`, `share` — all operations support cross-drive via `driveId`. `search` also covers scanned PDFs where the scan index is installed (`SHAREPOINT_SCAN_INDEX`, see `files/scan-index.js`) |
 | `search` | Unified search | Keyword-based search across mail, files, events — returns `ID` and `DriveID` for actionable results |
 | `contacts` | Outlook contacts | `list`, `get`, `create`, `update`, `delete`, `search`, `list_folders` |
 | `planner` | Microsoft Planner | Entity+operation: `plan.list`, `task.create`, `bucket.get_tasks`, `user.lookup`, etc. |

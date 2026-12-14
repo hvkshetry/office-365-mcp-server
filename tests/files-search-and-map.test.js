@@ -20,6 +20,7 @@ const { ensureAuthenticated } = require('../auth');
 const { callGraphAPI } = require('../utils/graph-api');
 const { filesTools } = require('../files');
 const config = require('../config');
+process.env.SHAREPOINT_SCAN_INDEX = '/nonexistent'; // these tests are about Microsoft Search alone
 
 const filesHandler = filesTools.find(t => t.name === 'files').handler;
 const mapHandler = filesTools.find(t => t.name === 'files_map_sharepoint_path').handler;
