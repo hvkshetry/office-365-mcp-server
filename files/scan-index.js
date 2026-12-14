@@ -1,6 +1,6 @@
 /**
  * SCAN_INDEX_RULE: Microsoft Search cannot read a PDF page that is only a picture. Where the nightly job
- * services/sharepoint-scan-index (PuranOS monorepo) has read those pages, the files search looks in its index too. The
+ * services/sharepoint-scan-index (PuranOS monorepo) has read those pages, both file searches look in its index too. The
  * index carries no SharePoint permissions, so a hit is shown only after Graph returns that file to the caller's own
  * sign-in; that also drops files moved or deleted since the last reading. A host without the index searches as before.
  */
@@ -49,7 +49,7 @@ function excerpt(text, words) {
   return flat.slice(start, start + 180).trim();
 }
 
-/** {files: [{file, page, found, excerpt, copies}], note}; `skip` holds ids Microsoft Search has listed already. */
+/** {files: [{file, page, found, excerpt, copies}], note}; `skip` holds the ids and links listed already. */
 async function searchScans(accessToken, words, skip, limit = SHOW) {
   const file = indexPath();
   if (!words.length || !fs.existsSync(file)) return { files: [], note: '' };
@@ -58,11 +58,11 @@ async function searchScans(accessToken, words, skip, limit = SHOW) {
   try {
     const { DatabaseSync } = process.getBuiltinModule('node:sqlite');
     db = new DatabaseSync(file, { readOnly: true });
-    const copiesOf = db.prepare('SELECT drive, item FROM files WHERE content = ? ORDER BY modified DESC');
+    const copiesOf = db.prepare('SELECT drive, item, url FROM files WHERE content = ? ORDER BY modified DESC');
     const textOf = db.prepare('SELECT text FROM pages WHERE rowid = ?');
     const candidates = matchScans(db, wanted)
       .map(hit => ({ ...hit, copies: copiesOf.all(hit.content) }))
-      .filter(hit => hit.copies.length && !hit.copies.some(copy => skip.has(copy.item)));
+      .filter(hit => hit.copies.length && !hit.copies.some(copy => skip.has(copy.item) || skip.has(copy.url)));
     const files = [];
     let unchecked = null;
     for (let i = 0; i < Math.min(candidates.length, CHECK) && files.length < SHOW; i += SHOW) {

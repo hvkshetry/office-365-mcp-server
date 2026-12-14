@@ -36,7 +36,7 @@ function page(n, { total, more, startAt = 0 }) {
           resource: {
             id: `id${startAt + i}`,
             name: `manual-${startAt + i}.pdf`,
-            webUrl: 'https://example.sharepoint.com/x.pdf',
+            webUrl: `https://example.sharepoint.com/manual-${startAt + i}.pdf`,
             lastModifiedDateTime: '2026-08-01T00:00:00Z',
             parentReference: { driveId: 'drive1', path: '/Manuals' }
           }

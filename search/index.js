@@ -7,6 +7,7 @@ const { ensureAuthenticated } = require('../auth');
 const { callGraphAPI } = require('../utils/graph-api');
 const config = require('../config');
 const { safeTool } = require('../utils/errors');
+const { moreMatches } = require('../files/more-matches');
 
 /**
  * Main search handler - single entry point for all search operations
@@ -158,7 +159,16 @@ async function smartUnifiedSearch(accessToken, args) {
     ? await enrichSearchResults(accessToken, response, includeExcelData)
     : extractBasicResults(response);
     
-  return formatSmartResults(processedResults);
+  const files = validEntityTypes.every(type => ['driveItem', 'listItem'].includes(type)) && !from;
+  const more = files ? await moreMatches(accessToken, {
+    query,
+    fileTypes,
+    limit: effectiveLimit,
+    listed: processedResults.results.map(hit => hit.resource),
+    loosen: any => buildSmartKQLQuery(any, { fileTypes, dateRange, filters }),
+    scans: !dateRange && !filters
+  }) : { count: 0, text: '' };
+  return formatSmartResults(processedResults, more);
 }
 
 /**
@@ -477,7 +487,7 @@ function extractHits(response) {
 /**
  * Format smart search results with rich information
  */
-function formatSmartResults(data) {
+function formatSmartResults(data, more = { count: 0, text: '' }) {
   const { results, suggestions, aggregations, totalCount } = data;
   
   let output = `Found ${totalCount} result${totalCount !== 1 ? 's' : ''}\n`;
@@ -523,8 +533,9 @@ function formatSmartResults(data) {
       }
     });
   } else {
-    output += '\nNo results found. Try adjusting your search query.\n';
+    output += more.count ? '\nNo file matches every word.\n' : '\nNo results found. Try adjusting your search query.\n';
   }
+  if (more.text) output += `${more.text}\n`;
   
   output += '\nSource: Microsoft Search index (asynchronously crawled). '
          + 'Recently changed items may not be indexed yet; a miss is not proof of absence. '

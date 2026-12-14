@@ -5,7 +5,7 @@
 
 const { ensureAuthenticated } = require('../auth');
 const { callGraphAPI } = require('../utils/graph-api');
-const { searchScans } = require('./scan-index');
+const { describeFile, moreMatches } = require('./more-matches');
 const config = require('../config');
 const { safeTool } = require('../utils/errors');
 const { validateId } = require('../utils/validate');
@@ -630,51 +630,6 @@ async function shareFile(accessToken, params) {
 }
 
 /**
- * ANY_WORD_RULE: Microsoft Search returns only files holding every word, so one wrong word finds nothing. When a
- * query finds fewer than ANY_WORD_BELOW files, the same words are searched once more, any of them matching, and the
- * extra files are listed after the exact ones under their own heading. On 79 live questions about our own
- * documents (2026-12-14) the right file was in the answer for 66% instead of 47%, and empty answers fell from 12 to 1.
- */
-const ANY_WORD_BELOW = 10;
-const COMMON_WORDS = new Set(('the a an of for in on at to and or is are was were be been what which who whom where '
-  + 'when why how much many does did do has have had with by from it its that this these those as under per into than '
-  + 'then must should can could will would there their they we our you your').split(' '));
-
-/**
- * A query's plain words and its property filters (filetype:pdf, author:x); quotes, brackets, AND and OR are dropped.
- * Null for a query that excludes something: its words alone would return that.
- */
-function queryParts(query) {
-  if (/\b(NOT|NEAR|ONEAR|XRANK)\b|(^|[\s(])-["\w]/.test(query)) return null;
-  const filters = new Map();
-  const rest = query.replace(/\b([A-Za-z]+)(:|[<>]=?|=)\s*("[^"]*"|[^\s()]+)/g, (filter, property) => {
-    const key = property.toLowerCase();
-    filters.set(key, [...(filters.get(key) || []), filter]);
-    return ' ';
-  });
-  const words = [...new Set(rest.replace(/\b(AND|OR)\b/g, ' ').match(/[\p{L}\p{N}][\p{L}\p{N}_.\-/]*/gu) || [])]
-    .filter(word => word.length > 1 && !COMMON_WORDS.has(word.toLowerCase()));
-  return { words, filters };
-}
-
-/** The any-word form of a query, its filters still holding. Null when there are not two words to choose between. */
-function anyWordQuery(query) {
-  const { words, filters } = queryParts(query) || { words: [] };
-  if (words.length < 2) return null;
-  return [words.map(word => `"${word}"`), ...filters.values()].map(any => `(${any.join(' OR ')})`).join(' AND ');
-}
-
-/** The words to look for in scanned PDFs; none when the query asks for something the scan index cannot honour. */
-function scanWords(query, fileTypes) {
-  const pdf = type => type.toLowerCase().replace(/^\./, '') === 'pdf';
-  if (fileTypes?.length && !fileTypes.some(pdf)) return [];
-  const { words, filters } = queryParts(query) || { words: [], filters: new Map() };
-  const onlyPdf = [...filters].every(([key, values]) => key === 'filetype'
-    && values.some(value => pdf(value.replace(/^[^:=]*[:=]\s*/, '').replace(/"/g, ''))));
-  return onlyPdf ? words : [];
-}
-
-/**
  * Search for files
  */
 async function searchFiles(accessToken, params) {
@@ -754,63 +709,20 @@ async function searchFiles(accessToken, params) {
     }
   }
 
-  const anyWord = effectiveScope !== 'me' && items.length < Math.min(ANY_WORD_BELOW, maxResults) && anyWordQuery(query);
-  let looser = [];
-  let looserNote = '';
-  if (anyWord) {
-    try {
-      const response = await callGraphAPI(accessToken, 'POST', endpoint, {
-        requests: [{
-          entityTypes: ['driveItem'],
-          query: { queryString: `${anyWord}${typeFilter}` },
-          from: 0,
-          size: PAGE_SIZE
-        }]
-      }, {});
-      const exact = new Set(items.map(item => item.resource.id));
-      looser = (response.value?.[0]?.hitsContainers?.[0]?.hits || [])
-        .filter(hit => !exact.has(hit.resource.id))
-        .slice(0, maxResults - items.length);
-    } catch (error) {
-      looserNote = `\n\nThe any-word retry failed: ${error.message}`; // the exact answer stands
-    }
-  }
+  const more = effectiveScope === 'me' ? { count: 0, text: '' } : await moreMatches(accessToken, {
+    query, fileTypes, limit: maxResults, listed: items.map(item => item.resource), loosen: any => `${any}${typeFilter}`
+  });
 
-  const scans = effectiveScope === 'me' ? { files: [], note: '' }
-    : await searchScans(accessToken, scanWords(query, fileTypes),
-      new Set([...items, ...looser].map(item => item.resource.id)), maxResults);
-
-  if (items.length === 0 && looser.length === 0 && scans.files.length === 0) {
+  if (items.length === 0 && more.count === 0) {
     return {
-      content: [{ type: "text", text: `No files found matching your search.${looserNote}${scans.note}` }]
+      content: [{ type: "text", text: `No files found matching your search.${more.text}` }]
     };
   }
 
   const shown = items.slice(0, maxResults);
   const truncated = moreAvailable || (reportedTotal !== null && reportedTotal > shown.length);
 
-  const describe = (item, index) => {
-    const file = effectiveScope === 'me' ? item : item.resource;
-    const driveInfo = file.parentReference?.driveId
-      ? `\n   DriveID: ${file.parentReference.driveId}`
-      : '';
-    return `${index + 1}. ${file.name}
-   Path: ${file.parentReference?.path || 'N/A'}
-   WebURL: ${file.webUrl || 'N/A'}
-   Modified: ${new Date(file.lastModifiedDateTime).toLocaleString()}
-   ID: ${file.id}${driveInfo}`;
-  };
-  const scanResults = scans.files.length
-    ? `\n\nScanned PDFs holding the words as pictures (read by machine, so check the page before relying on it):\n\n`
-      + scans.files.map(({ file, page, excerpt, copies }, index) =>
-        `${describe({ resource: file }, shown.length + looser.length + index)}
-   Page ${page}: "${excerpt}"${copies > 1 ? `\n   Identical copies: ${copies - 1} more` : ''}`).join('\n\n')
-    : '';
-  const results = shown.map(describe).join('\n\n');
-  const looserResults = looser.length
-    ? `\n\nFiles matching only some of the words (best first; ${shown.length ? 'in addition to the above' : 'no file matches all of them'}):\n\n`
-      + looser.map((item, index) => describe(item, shown.length + index)).join('\n\n')
-    : '';
+  const results = shown.map((item, index) => describeFile(effectiveScope === 'me' ? item : item.resource, index)).join('\n\n');
 
   // State the total when Graph gives one, and never let a truncated list read
   // as the complete set -- that is what made 51 PDFs look like 20.
@@ -824,7 +736,7 @@ async function searchFiles(accessToken, params) {
   return {
     content: [{
       type: "text",
-      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${looserResults}${looserNote}${scanResults}${scans.note}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
+      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${more.text}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
     }]
   };
 }
