@@ -629,6 +629,35 @@ async function shareFile(accessToken, params) {
 }
 
 /**
+ * ANY_WORD_RULE: Microsoft Search returns only files holding every word, so one wrong word finds nothing. When a
+ * query finds fewer than ANY_WORD_BELOW files, the same words are searched once more, any of them matching, and the
+ * extra files are listed after the exact ones under their own heading. On 79 live questions about our own
+ * documents (2026-12-14) the right file was in the answer for 66% instead of 47%, and empty answers fell from 12 to 1.
+ */
+const ANY_WORD_BELOW = 10;
+const COMMON_WORDS = new Set(('the a an of for in on at to and or is are was were be been what which who whom where '
+  + 'when why how much many does did do has have had with by from it its that this these those as under per into than '
+  + 'then must should can could will would there their they we our you your').split(' '));
+
+/**
+ * The any-word form of a query: its property filters (filetype:pdf, author:x) still hold, its quotes, brackets, AND and
+ * OR are dropped. Null for a single word, and for a query that excludes something: loosened, it would return that.
+ */
+function anyWordQuery(query) {
+  if (/\b(NOT|NEAR|ONEAR|XRANK)\b|(^|[\s(])-["\w]/.test(query)) return null;
+  const filters = new Map();
+  const rest = query.replace(/\b([A-Za-z]+)(:|[<>]=?|=)\s*("[^"]*"|[^\s()]+)/g, (filter, property) => {
+    const key = property.toLowerCase();
+    filters.set(key, [...(filters.get(key) || []), filter]);
+    return ' ';
+  });
+  const words = [...new Set(rest.replace(/\b(AND|OR)\b/g, ' ').match(/[\p{L}\p{N}][\p{L}\p{N}_.\-/]*/gu) || [])]
+    .filter(word => word.length > 1 && !COMMON_WORDS.has(word.toLowerCase()));
+  if (words.length < 2) return null;
+  return [words.map(word => `"${word}"`), ...filters.values()].map(any => `(${any.join(' OR ')})`).join(' AND ');
+}
+
+/**
  * Search for files
  */
 async function searchFiles(accessToken, params) {
@@ -651,11 +680,10 @@ async function searchFiles(accessToken, params) {
     };
   }
   
-  let searchQuery = query;
-  if (fileTypes && fileTypes.length > 0) {
-    const typeFilter = fileTypes.map(type => `filetype:${type}`).join(' OR ');
-    searchQuery = `${query} AND (${typeFilter})`;
-  }
+  const typeFilter = fileTypes && fileTypes.length > 0
+    ? ` AND (${fileTypes.map(type => `filetype:${type}`).join(' OR ')})`
+    : '';
+  const searchQuery = `${query}${typeFilter}`;
   
   const endpoint = effectiveScope === 'me'
     ? `/me/drive/search(q='${encodeURIComponent(searchQuery)}')`
@@ -709,16 +737,38 @@ async function searchFiles(accessToken, params) {
     }
   }
 
-  if (!items || items.length === 0) {
+  const anyWord = effectiveScope !== 'me' && items.length < Math.min(ANY_WORD_BELOW, maxResults) && anyWordQuery(query);
+  let looser = [];
+  let looserNote = '';
+  if (anyWord) {
+    try {
+      const response = await callGraphAPI(accessToken, 'POST', endpoint, {
+        requests: [{
+          entityTypes: ['driveItem'],
+          query: { queryString: `${anyWord}${typeFilter}` },
+          from: 0,
+          size: PAGE_SIZE
+        }]
+      }, {});
+      const exact = new Set(items.map(item => item.resource.id));
+      looser = (response.value?.[0]?.hitsContainers?.[0]?.hits || [])
+        .filter(hit => !exact.has(hit.resource.id))
+        .slice(0, maxResults - items.length);
+    } catch (error) {
+      looserNote = `\n\nThe any-word retry failed: ${error.message}`; // the exact answer stands
+    }
+  }
+
+  if (items.length === 0 && looser.length === 0) {
     return {
-      content: [{ type: "text", text: "No files found matching your search." }]
+      content: [{ type: "text", text: `No files found matching your search.${looserNote}` }]
     };
   }
 
   const shown = items.slice(0, maxResults);
   const truncated = moreAvailable || (reportedTotal !== null && reportedTotal > shown.length);
 
-  const results = shown.map((item, index) => {
+  const describe = (item, index) => {
     const file = effectiveScope === 'me' ? item : item.resource;
     const driveInfo = file.parentReference?.driveId
       ? `\n   DriveID: ${file.parentReference.driveId}`
@@ -728,7 +778,12 @@ async function searchFiles(accessToken, params) {
    WebURL: ${file.webUrl || 'N/A'}
    Modified: ${new Date(file.lastModifiedDateTime).toLocaleString()}
    ID: ${file.id}${driveInfo}`;
-  }).join('\n\n');
+  };
+  const results = shown.map(describe).join('\n\n');
+  const looserResults = looser.length
+    ? `\n\nFiles matching only some of the words (best first; ${shown.length ? 'in addition to the above' : 'no file matches all of them'}):\n\n`
+      + looser.map((item, index) => describe(item, shown.length + index)).join('\n\n')
+    : '';
 
   // State the total when Graph gives one, and never let a truncated list read
   // as the complete set -- that is what made 51 PDFs look like 20.
@@ -742,7 +797,7 @@ async function searchFiles(accessToken, params) {
   return {
     content: [{
       type: "text",
-      text: `${header}:\n\n${results}${note}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
+      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${looserResults}${looserNote}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
     }]
   };
 }

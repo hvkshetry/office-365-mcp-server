@@ -45,6 +45,65 @@ function page(n, { total, more, startAt = 0 }) {
   };
 }
 
+describe('files search any-word retry (ANY_WORD_RULE)', () => {
+  beforeEach(() => {
+    jest.resetAllMocks();
+    ensureAuthenticated.mockResolvedValue('mock-access-token');
+  });
+  const sent = () => callGraphAPI.mock.calls.map(c => c[3].requests[0].query.queryString);
+
+  it('adds files matching some of the words, after the exact ones and without repeats', async () => {
+    callGraphAPI
+      .mockResolvedValueOnce(page(1, { total: 1, more: false }))
+      .mockResolvedValueOnce(page(3, { total: 3, more: false }));
+    const text = (await filesHandler({
+      operation: 'search', query: 'the Alfa decanter quotation', fileTypes: ['pdf']
+    })).content[0].text;
+    expect(sent()).toEqual(['the Alfa decanter quotation AND (filetype:pdf)',
+      '("Alfa" OR "decanter" OR "quotation") AND (filetype:pdf)']);
+    expect(text.match(/ID: id0\b/g)).toHaveLength(1);
+    expect(text.indexOf('manual-0.pdf')).toBeLessThan(text.indexOf('matching only some of the words'));
+    expect(text).toContain('3. manual-2.pdf');
+  });
+
+  it('says that no file holds every word when only the retry finds any', async () => {
+    callGraphAPI
+      .mockResolvedValueOnce(page(0, { total: 0, more: false }))
+      .mockResolvedValueOnce(page(2, { total: 2, more: false }));
+    const text = (await filesHandler({ operation: 'search', query: 'pump datasheet' })).content[0].text;
+    expect(text).toContain('Found 0 files matching every word.');
+    expect(text).toContain('no file matches all of them');
+  });
+
+  it('loosens a query in search syntax but keeps its filters', async () => {
+    callGraphAPI
+      .mockResolvedValueOnce(page(0, { total: 0, more: false }))
+      .mockResolvedValueOnce(page(1, { total: 1, more: false }));
+    await filesHandler({
+      operation: 'search', query: '"feed pump" AND (quote OR AMC) author:"A B" (filetype:pdf OR filetype:docx)'
+    });
+    expect(sent()[1]).toBe('("feed" OR "pump" OR "quote" OR "AMC") AND (author:"A B") AND (filetype:pdf OR filetype:docx)');
+  });
+
+  it('does not loosen one word or a query that excludes something', async () => {
+    for (const query of ['PO-1234', 'PO-1234 filetype:pdf', 'pump NOT valve', 'pump datasheet -valve', 'pump datasheet -"check valve"']) {
+      callGraphAPI.mockClear();
+      callGraphAPI.mockResolvedValueOnce(page(0, { total: 0, more: false }));
+      await filesHandler({ operation: 'search', query });
+      expect(callGraphAPI).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('keeps the exact answer, and says so, when the retry fails', async () => {
+    callGraphAPI
+      .mockResolvedValueOnce(page(1, { total: 1, more: false }))
+      .mockRejectedValueOnce(new Error('throttled'));
+    const text = (await filesHandler({ operation: 'search', query: 'pump datasheet' })).content[0].text;
+    expect(text).toContain('manual-0.pdf');
+    expect(text).toContain('any-word retry failed: throttled');
+  });
+});
+
 describe('files search pagination (#38)', () => {
   beforeEach(() => {
     jest.clearAllMocks();
