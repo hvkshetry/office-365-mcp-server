@@ -33,6 +33,8 @@ function loadMailWithMocks() {
   jest.doMock('../auth', () => ({ ensureAuthenticated: jest.fn().mockResolvedValue('access-token') }));
   jest.doMock('../utils/graph-api', () => ({ callGraphAPI }));
   jest.doMock('../policy', () => ({
+    recipientRestrictionActive: jest.fn().mockReturnValue(false),
+    partitionRecipients: jest.fn(r => ({ kept: r || [], removed: [], enforced: false })),
     enforceMailPolicy: jest.fn().mockResolvedValue(null),
     recipientGateRefusal: jest.fn().mockResolvedValue(null),
     recordSideEffect
