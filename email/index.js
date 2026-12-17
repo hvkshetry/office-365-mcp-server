@@ -11,7 +11,9 @@ const { callGraphAPI } = require('../utils/graph-api');
 const { safeTool } = require('../utils/errors');
 const { validateId } = require('../utils/validate');
 const config = require('../config');
-const { enforceMailPolicy, recordSideEffect, recipientRestrictionActive, partitionRecipients } = require('../policy');
+const { enforceMailPolicy, getExecutionPolicy, recipientGateRefusal, recordSideEffect, recipientRestrictionActive, partitionRecipients } = require('../policy');
+const sendOnce = require('./send-once');
+const { deliverableRefusal } = require('../deliverables/guard');
 
 // Submodule imports
 const { handleEmailSearch } = require('./search');
@@ -41,6 +43,12 @@ const MIME_MAP = {
 };
 
 function buildFileAttachments(filePaths) {
+  return readFileAttachments(filePaths).map(read => read.attachment);
+}
+
+// Each file read ONCE: the Graph attachment and the bytes it carries, so the deliverable guard
+// (deliverables/guard.DELIVERABLE_GUARD_RULE) decides exactly the bytes that are sent.
+function readFileAttachments(filePaths) {
   if (!filePaths || !Array.isArray(filePaths) || filePaths.length === 0) return [];
   return filePaths.map(fp => {
     const resolved = path.resolve(fp);
@@ -54,12 +62,68 @@ function buildFileAttachments(filePaths) {
     const ext = path.extname(resolved).toLowerCase();
     const content = fs.readFileSync(resolved);
     return {
-      '@odata.type': '#microsoft.graph.fileAttachment',
       name: path.basename(resolved),
-      contentType: MIME_MAP[ext] || 'application/octet-stream',
-      contentBytes: content.toString('base64')
+      path: resolved,
+      data: content,
+      attachment: {
+        '@odata.type': '#microsoft.graph.fileAttachment',
+        name: path.basename(resolved),
+        contentType: MIME_MAP[ext] || 'application/octet-stream',
+        contentBytes: content.toString('base64')
+      }
     };
   });
+}
+
+// The guard reads each local file by its real path too, so a /control-narrative bundle's sidecar receipts resolve.
+const guardDocuments = read => read.map(({ name, data, path: filePath }) => ({ name, data, path: filePath }));
+
+const draftVersion = draft => `${draft?.changeKey || ''}|${draft?.lastModifiedDateTime || ''}`;
+
+// A draft as Graph holds it -- its version and its attachments, the bytes its send sends -- for the deliverable guard
+// (deliverables/guard.DELIVERABLE_GUARD_RULE). A reference attachment is a link (no bytes travel) and is decided by its
+// name; an item attachment (an attached Outlook item can itself carry files) is refused by name (fail closed).
+async function heldDraft(accessToken, prefix, draftId) {
+  const draft = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
+    { $select: 'changeKey,lastModifiedDateTime', $expand: 'attachments' });
+  const documents = [];
+  for (const attachment of draft?.attachments || []) {
+    const kind = attachment['@odata.type'] || '';
+    const name = attachment.name || attachment.id || '(unnamed attachment)';
+    if (kind === '#microsoft.graph.referenceAttachment') {
+      documents.push({ name, reference: true });
+      continue;
+    }
+    if (kind !== '#microsoft.graph.fileAttachment') {
+      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: ${name} is a ${kind || 'non-file'} attachment (an attached Outlook item can carry files office-mcp cannot read) on draft ${draftId}; attach the file itself; nothing was sent` };
+    }
+    let contentBytes = attachment.contentBytes;
+    if (typeof contentBytes !== 'string') {
+      validateId(attachment.id, 'attachmentId');
+      const full = await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}/attachments/${attachment.id}`, null, null);
+      contentBytes = full?.contentBytes;
+    }
+    if (typeof contentBytes !== 'string') {
+      return { refusal: `OFFICE_DRAFT_ATTACHMENT_UNVERIFIABLE: Graph returned no content for ${name} on draft ${draftId}; nothing was sent` };
+    }
+    documents.push({ name, data: Buffer.from(contentBytes, 'base64'), inline: attachment.isInline === true });
+  }
+  return { version: draftVersion(draft), documents };
+}
+
+async function draftVersionNow(accessToken, prefix, draftId) {
+  return draftVersion(await callGraphAPI(accessToken, 'GET', `${prefix}/messages/${draftId}`, null,
+    { $select: 'changeKey,lastModifiedDateTime' }));
+}
+
+// A reply draft the guard refused is removed, so no checked-and-refused draft waits in Drafts to be sent by hand.
+async function discardDraft(accessToken, prefix, draftId) {
+  try {
+    await callGraphAPI(accessToken, 'DELETE', `${prefix}/messages/${draftId}`, null, null);
+    return `the reply draft ${draftId} was deleted`;
+  } catch (error) {
+    return `the reply draft ${draftId} could not be deleted (${error.message}); delete it`;
+  }
 }
 
 function normalizeEmailAddress(address) {
@@ -193,6 +257,26 @@ function buildFallbackReplyRecipients(originalMessage, params, selfAddresses) {
   return { toRecipients, ccRecipients };
 }
 
+// The recipients a reply reaches, for the recipient gate (policy.js recipientGateRefusal): the original's from, sender
+// and replyTo; for reply-all its To and Cc too; and any to/cc/bcc the caller adds. A union, so never fewer than Graph
+// sends to; the replying mailbox is excluded, as Graph excludes it.
+async function replyGateRecipients(accessToken, prefix, params) {
+  const [originalMessage, selfAddresses] = await Promise.all([
+    fetchReplySourceMessage(accessToken, prefix, params.emailId),
+    getMailboxOwnerAddresses(accessToken, params.mailbox)
+  ]);
+  const reached = [originalMessage.from, originalMessage.sender, ...(originalMessage.replyTo || [])];
+  if (params.replyAll) {
+    reached.push(...(originalMessage.toRecipients || []), ...(originalMessage.ccRecipients || []));
+  }
+  for (const field of ['to', 'cc', 'bcc']) {
+    if (isPassed(params[field])) reached.push(...(Array.isArray(params[field]) ? params[field] : [params[field]]));
+  }
+  return reached
+    .map(recipientAddress)
+    .filter(address => address && !selfAddresses.has(normalizeEmailAddress(address)));
+}
+
 async function createReplyViaDraftFallback(accessToken, params, prefix, fileAttachments = []) {
   console.error('[EMAIL] Reply action hit mailbox routing error; using threaded draft fallback');
 
@@ -251,6 +335,36 @@ async function createReplyViaDraftFallback(accessToken, params, prefix, fileAtta
   };
 }
 
+// HOUSE-OFFICE-MCP-NO-AUTO-RETRY-ALL-MAIL-TRANSMITS-20261119: the one place a draft is sent (send_draft, a reply with
+// attachments, a reply through the draft fallback). Graph's helper never retries this call on 503/504; when its
+// outcome is unknown the error names the draft, so the agent can be told which draft to look for and send again.
+async function sendDraftById(accessToken, prefix, draftId) {
+  try {
+    return await callGraphAPI(
+      accessToken,
+      'POST',
+      `${prefix}/messages/${draftId}/send`,
+      null,
+      null
+    );
+  } catch (error) {
+    if (error && error.sendUnconfirmed) {
+      error.draftId = draftId;
+    }
+    throw error;
+  }
+}
+
+// The audit details and the agent's text for a mail-transmitting call whose outcome is unknown.
+function unconfirmedDetails(error) {
+  if (!error || !error.sendUnconfirmed) return {};
+  return {
+    send_unconfirmed: true,
+    status_code: error.statusCode || null,
+    ...(error.draftId ? { draftId: error.draftId } : {})
+  };
+}
+
 async function sendReplyViaDraftFallback(accessToken, params, prefix, fileAttachments = []) {
   const draft = await createReplyViaDraftFallback(
     accessToken,
@@ -258,13 +372,7 @@ async function sendReplyViaDraftFallback(accessToken, params, prefix, fileAttach
     prefix,
     fileAttachments
   );
-  await callGraphAPI(
-    accessToken,
-    'POST',
-    `${prefix}/messages/${draft.draftId}/send`,
-    null,
-    null
-  );
+  await sendDraftById(accessToken, prefix, draft.draftId);
   return draft;
 }
 
@@ -644,6 +752,11 @@ async function sendEmail(accessToken, params) {
       };
     }
 
+    const gateRefusal = await recipientGateRefusal('send', [params.to, params.cc, params.bcc], params);
+    if (gateRefusal) {
+      return { content: [{ type: "text", text: gateRefusal }] };
+    }
+
     const message = {
       subject: params.subject,
       body: {
@@ -680,38 +793,115 @@ async function sendEmail(accessToken, params) {
     }
 
     // Attach files if provided
+    let sentFiles = [];
     if (params.attachments && params.attachments.length > 0) {
-      message.attachments = buildFileAttachments(params.attachments);
+      sentFiles = readFileAttachments(params.attachments);
+      message.attachments = sentFiles.map(read => read.attachment);
+    }
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the bytes in `message.attachments`, before any Graph call.
+    const guardRefusal = await deliverableRefusal({
+      channel: 'mail', operation: 'send', documents: guardDocuments(sentFiles), confirm: params.sendGuardConfirm,
+      body: params.body, recipients: [params.to, params.cc, params.bcc], purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
+
+    // HOUSE-OFFICE-MCP-SEND-ONCE-20261119: a keyed send (policy.send_once) goes out exactly once: the sent ledger or
+    // the mailbox's Sent Items already holding the key answers "already sent" and nothing is sent again.
+    const once = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
+    if (once) {
+      const prior = await sendOnce.alreadySent(once, config.getMailboxPrefix(params.mailbox),
+        (method, endpoint, body, query) => callGraphAPI(accessToken, method, endpoint, body, query));
+      if (prior.sent) {
+        await recordSideEffect('mail.send', 'success', params.mailbox || null, {
+          to: toRecipients, subject: params.subject, send_key: once.key, already_sent: true, witness: prior.witness,
+          ...(prior.ledgerWriteError ? { ledger_write_failed: true, ledger_error: String(prior.ledgerWriteError).slice(0, 300) } : {})
+        });
+        return {
+          content: [{ type: "text", text: `Email already sent for ${once.key} (${prior.witness}); not sent again (${sendOnce.SEND_ONCE_RULING_ID}).` }]
+        };
+      }
     }
 
     const sendEndpoint = `${config.getMailboxPrefix(params.mailbox)}/sendMail`;
-    await callGraphAPI(
+    const postMessage = outgoing => callGraphAPI(
       accessToken,
       'POST',
       sendEndpoint,
       {
-        message: message,
+        message: outgoing,
         saveToSentItems: true
       },
       null
     );
+    let stampRejection = null;
+    let ledgerError = null;
+    if (once) {
+      try {
+        await postMessage(sendOnce.stampSendKey(message, once.key));
+      } catch (error) {
+        // Only a definite request-validation refusal (HTTP 400) proves nothing went out: send once more, unstamped,
+        // so the day's email is not lost to the stamp. A timeout, a 5xx or anything ambiguous is never retried here:
+        // the first send may have gone out.
+        if (!sendOnce.definiteStampRejection(error)) {
+          throw error;
+        }
+        stampRejection = String(error.message || error).slice(0, 300);
+        console.error(`[EMAIL] Send key stamp refused by Graph (${stampRejection}); sending once unstamped`);
+        await postMessage(message);
+      }
+      // Graph accepted the send: a ledger that cannot be written never fails the call (Sent Items is the witness).
+      ledgerError = sendOnce.recordSent(once, {
+        to: toRecipients, subject: params.subject, mailbox: params.mailbox || null,
+        ...(stampRejection ? { stamp_rejected: true } : {})
+      });
+      if (ledgerError) {
+        console.error(`[EMAIL] Sent ledger not written for ${once.key}: ${ledgerError}`);
+      }
+    } else {
+      await postMessage(message);
+    }
 
     const attachCount = message.attachments ? message.attachments.length : 0;
     const attachMsg = attachCount > 0 ? ` with ${attachCount} attachment(s)` : '';
     await recordSideEffect('mail.send', 'success', params.mailbox || null, {
       to: toRecipients,
       subject: params.subject,
-      attachments: attachCount
+      attachments: attachCount,
+      ...(once ? { send_key: once.key } : {}),
+      ...(stampRejection ? { stamp_rejected: true, stamp_rejection: stampRejection } : {}),
+      ...(ledgerError ? { ledger_write_failed: true, ledger_error: String(ledgerError).slice(0, 300) } : {})
     });
     return {
       content: [{ type: "text", text: `Email sent successfully${attachMsg}!` }]
     };
   } catch (error) {
     console.error('[EMAIL] Send error:', error.message);
+    // HOUSE-OFFICE-MCP-NO-SENDMAIL-AUTO-RETRY-20261119: a sendMail answered 5xx, or not answered, was not retried: the
+    // email may have gone out. The audit row says so, and the agent is told to check Sent Items before sending again.
+    const unconfirmed = Boolean(error && error.sendUnconfirmed);
     await recordSideEffect('mail.send', 'failed', params?.mailbox || null, {
       error: error.message,
-      subject: params?.subject || null
+      subject: params?.subject || null,
+      ...(unconfirmed ? { send_unconfirmed: true, status_code: error.statusCode || null } : {})
     });
+    if (unconfirmed) {
+      let keyed = null;
+      try {
+        keyed = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
+      } catch (policyError) {
+        keyed = null;
+      }
+      const keyedNote = keyed
+        ? `\nThis send is keyed (${keyed.key}): a repeated mail send in this dispatch asks Sent Items for that key ` +
+          'first and sends nothing if the email is there, so after waiting a minute it is safe to send again.'
+        : '';
+      return {
+        content: [{ type: "text", text: `Email send UNCONFIRMED: ${error.message}${keyedNote}` }]
+      };
+    }
     return {
       content: [{ type: "text", text: `Email send error: ${error.message}` }]
     };
@@ -745,6 +935,15 @@ async function replyToEmail(accessToken, params) {
       };
     }
     validateId(params.emailId, 'emailId');
+
+    const gateRefusal = await recipientGateRefusal(
+      'reply',
+      () => replyGateRecipients(accessToken, config.getMailboxPrefix(params.mailbox), params),
+      params
+    );
+    if (gateRefusal) {
+      return { content: [{ type: "text", text: gateRefusal }] };
+    }
 
     // ---- Resolve, filter, pin -------------------------------------------
     // `reply`/`replyAll` name no recipients in params: Graph expands the thread
@@ -838,10 +1037,21 @@ async function replyToEmail(accessToken, params) {
       : '';
 
     const prefix = config.getMailboxPrefix(params.mailbox);
-    const fileAttachments = params.attachments && params.attachments.length > 0
-      ? buildFileAttachments(params.attachments)
+    const sentFiles = params.attachments && params.attachments.length > 0
+      ? readFileAttachments(params.attachments)
       : [];
+    const fileAttachments = sentFiles.map(read => read.attachment);
     const hasAttachments = fileAttachments.length > 0;
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the bytes in `fileAttachments`, before any Graph write.
+    const guardRefusal = await deliverableRefusal({
+      channel: 'mail', operation: 'reply', documents: guardDocuments(sentFiles), confirm: params.sendGuardConfirm,
+      body: params.body, recipients: () => replyGateRecipients(accessToken, prefix, params),
+      purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
 
     try {
       // If attachments are provided, use createReply -> addAttachments -> send
@@ -866,13 +1076,22 @@ async function replyToEmail(accessToken, params) {
           );
         }
 
-        await callGraphAPI(
-          accessToken,
-          'POST',
-          `${prefix}/messages/${draft.id}/send`,
-          null,
-          null
-        );
+        // DELIVERABLE_GUARD_RULE: the reply as Graph holds it, with any inline attachment it carried over from the
+        // thread (never one of ours: those go under the token; an inherited one may not be a house deliverable).
+        const held = await heldDraft(accessToken, prefix, draft.id);
+        const ownPaths = new Map(sentFiles.map(read => [read.name, read.path]));
+        const heldRefusal = held.refusal || await deliverableRefusal({
+          channel: 'mail', operation: 'reply', confirm: params.sendGuardConfirm, body: params.body,
+          purpose: params.controlPurpose, recipients: () => replyGateRecipients(accessToken, prefix, params),
+          documents: held.documents.map(doc => (doc.reference || doc.inline || !ownPaths.has(doc.name)
+            ? { ...doc, inherited: true } : { ...doc, path: ownPaths.get(doc.name) }))
+        });
+        if (heldRefusal) {
+          const discarded = await discardDraft(accessToken, prefix, draft.id);
+          return { content: [{ type: "text", text: `${heldRefusal}; ${discarded}` }] };
+        }
+
+        await sendDraftById(accessToken, prefix, draft.id);
 
         await recordSideEffect('mail.reply', 'success', params.mailbox || null, {
           emailId: params.emailId,
@@ -934,8 +1153,21 @@ async function replyToEmail(accessToken, params) {
     console.error('[EMAIL] Reply error:', error.message);
     await recordSideEffect('mail.reply', 'failed', params?.mailbox || null, {
       error: error.message,
-      emailId: params?.emailId || null
+      emailId: params?.emailId || null,
+      ...unconfirmedDetails(error)
     });
+    if (error && error.sendUnconfirmed) {
+      // the reply may have gone out: the agent checks Sent Items first; a reply that was being sent as a draft is
+      // finished by sending that draft, never by replying again
+      const draftNote = error.draftId
+        ? `\nThe reply was being sent as draft ${error.draftId}. If it is still absent from Sent Items after a ` +
+          `minute and that draft is still in Drafts, send that draft (mail { operation: "send_draft", draftId: ` +
+          `"${error.draftId}" }); do not reply again, which would write a second reply.`
+        : '';
+      return {
+        content: [{ type: "text", text: `Email reply UNCONFIRMED: ${error.message}${draftNote}` }]
+      };
+    }
     return {
       content: [{ type: "text", text: `Email reply error: ${error.message}` }]
     };
@@ -1210,25 +1442,59 @@ async function createDraft(accessToken, params) {
       draftMessage.attachments = buildFileAttachments(params.attachments);
     }
 
-    const response = await callGraphAPI(
-      accessToken,
-      'POST',
-      `${config.getMailboxPrefix(params.mailbox)}/messages`,
-      draftMessage,
-      null
-    );
+    // HOUSE-OFFICE-MCP-KEYED-SEND-COVERS-SENT-DRAFT-20261120: a keyed dispatch that writes its email as a draft first.
+    // The witnesses are asked before anything is written, and the draft is created carrying the key.
+    const prefix = config.getMailboxPrefix(params.mailbox);
+    const once = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
+    if (once) {
+      const prior = await sendOnce.alreadySent(once, prefix,
+        (method, endpoint, body, query) => callGraphAPI(accessToken, method, endpoint, body, query));
+      if (prior.sent) {
+        await recordSideEffect('mail.draft', 'success', params.mailbox || null, {
+          subject: params.subject || null, send_key: once.key, already_sent: true, witness: prior.witness,
+          ...(prior.ledgerWriteError ? { ledger_write_failed: true, ledger_error: String(prior.ledgerWriteError).slice(0, 300) } : {})
+        });
+        return {
+          content: [{ type: "text", text: `Email already sent for ${once.key} (${prior.witness}); no draft was written and there is nothing to send (${sendOnce.KEYED_DRAFT_RULING_ID}).` }]
+        };
+      }
+    }
+
+    const writeDraft = outgoing => callGraphAPI(accessToken, 'POST', `${prefix}/messages`, outgoing, null);
+    let response;
+    let stampRejection = null;
+    if (once) {
+      try {
+        response = await writeDraft(sendOnce.stampSendKey(draftMessage, once.key));
+      } catch (error) {
+        // only a definite refusal of the stamped draft: it is written once more, unstamped; send_draft stamps again
+        if (!sendOnce.definiteStampRejection(error)) {
+          throw error;
+        }
+        stampRejection = String(error.message || error).slice(0, 300);
+        console.error(`[EMAIL] Graph refused the stamped draft for ${once.key}; writing it unstamped: ${stampRejection}`);
+        response = await writeDraft(draftMessage);
+      }
+    } else {
+      response = await writeDraft(draftMessage);
+    }
 
     const attachCount = draftMessage.attachments ? draftMessage.attachments.length : 0;
     const attachMsg = attachCount > 0 ? `\nAttachments: ${attachCount}` : '';
     await recordSideEffect('mail.draft', 'success', params.mailbox || null, {
       draftId: response.id,
       subject: response.subject || params.subject || null,
-      attachments: attachCount
+      attachments: attachCount,
+      ...(once ? { send_key: once.key } : {}),
+      ...(stampRejection ? { stamp_rejected: true, stamp_rejection: stampRejection } : {})
     });
+    const keyedMsg = once
+      ? `\nKeyed send ${once.key}: send this draft with mail { operation: "send_draft", draftId: "${response.id}" }; it goes out once.`
+      : '';
     return {
       content: [{
         type: "text",
-        text: `Draft created successfully!\nDraft ID: ${response.id}\nSubject: ${response.subject || '(No subject)'}${attachMsg}`
+        text: `Draft created successfully!\nDraft ID: ${response.id}\nSubject: ${response.subject || '(No subject)'}${attachMsg}${keyedMsg}`
       }]
     };
   } catch (error) {
@@ -1371,6 +1637,15 @@ async function sendDraft(accessToken, params) {
     }
     validateId(draftId, 'draftId');
 
+    const gateRefusal = await recipientGateRefusal('send_draft', async () => {
+      const draft = await callGraphAPI(accessToken, 'GET', `${config.getMailboxPrefix(mailbox)}/messages/${draftId}`,
+        null, { $select: 'toRecipients,ccRecipients,bccRecipients' });
+      return [draft.toRecipients, draft.ccRecipients, draft.bccRecipients];
+    }, params);
+    if (gateRefusal) {
+      return { content: [{ type: "text", text: gateRefusal }] };
+    }
+
     // `send_draft` carries only a draftId -- the recipients live on the
     // server-side draft, so the recipient fence in enforceMailPolicy() cannot
     // see them. Resolve them here and refuse rather than strip: `draft` and
@@ -1407,16 +1682,67 @@ async function sendDraft(accessToken, params) {
       }
     }
 
-    await callGraphAPI(
-      accessToken,
-      'POST',
-      `${config.getMailboxPrefix(mailbox)}/messages/${draftId}/send`,
-      null,
-      null
-    );
+    // HOUSE-OFFICE-MCP-KEYED-SEND-COVERS-SENT-DRAFT-20261120: a keyed dispatch sending its draft goes out exactly once,
+    // as a keyed `mail send` does: the sent ledger or Sent Items already holding the key answers "already sent".
+    const prefix = config.getMailboxPrefix(mailbox);
+    const once = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
+    let stampRejection = null;
+    let ledgerError = null;
+    if (once) {
+      const prior = await sendOnce.alreadySent(once, prefix,
+        (method, endpoint, body, query) => callGraphAPI(accessToken, method, endpoint, body, query));
+      if (prior.sent) {
+        await recordSideEffect('mail.send_draft', 'success', mailbox || null, {
+          draftId, send_key: once.key, already_sent: true, witness: prior.witness,
+          ...(prior.ledgerWriteError ? { ledger_write_failed: true, ledger_error: String(prior.ledgerWriteError).slice(0, 300) } : {})
+        });
+        return {
+          content: [{ type: "text", text: `Email already sent for ${once.key} (${prior.witness}); the draft was not sent (${sendOnce.KEYED_DRAFT_RULING_ID}).` }]
+        };
+      }
+      // The stamp, on whatever wrote the draft (the same value where `mail draft` already put it). It sends nothing,
+      // so however it fails the draft is still sent, once: a stamp that cannot be put on never costs the email.
+      try {
+        await callGraphAPI(accessToken, 'PATCH', `${prefix}/messages/${draftId}`, sendOnce.draftStampPatch(once.key), null);
+      } catch (error) {
+        stampRejection = String(error.message || error).slice(0, 300);
+        console.error(`[EMAIL] The send key could not be put on draft ${draftId} for ${once.key}; sending it unstamped: ${stampRejection}`);
+      }
+    }
+
+    // deliverables/guard.DELIVERABLE_GUARD_RULE: the draft's attachments as Graph holds them. A draft carrying a house
+    // deliverable is refused (its body is not the bytes office-mcp holds, so no token can bind it: send or reply
+    // instead); the draft's version is read again after the check, so a draft changed meanwhile is not sent. After the
+    // send-once answer and its stamp (an already-sent draft reads nothing; the stamp moves the version), before the send.
+    const held = await heldDraft(accessToken, prefix, draftId);
+    const guardRefusal = held.refusal || await deliverableRefusal({
+      channel: 'mail', operation: 'send_draft', documents: held.documents, purpose: params.controlPurpose
+    });
+    if (guardRefusal) {
+      return { content: [{ type: "text", text: guardRefusal }] };
+    }
+    if (await draftVersionNow(accessToken, prefix, draftId) !== held.version) {
+      return { content: [{ type: "text", text: `OFFICE_DRAFT_CHANGED_DURING_CHECK: draft ${draftId} changed while its attachments were checked; nothing was sent; send it again` }] };
+    }
+
+    await sendDraftById(accessToken, prefix, draftId);
+
+    if (once) {
+      // Graph accepted the send: a ledger that cannot be written never fails the call (Sent Items is the witness).
+      ledgerError = sendOnce.recordSent(once, {
+        via: 'send_draft', draft_id: draftId, mailbox: mailbox || null, ruling: sendOnce.KEYED_DRAFT_RULING_ID,
+        ...(stampRejection ? { stamp_rejected: true } : {})
+      });
+      if (ledgerError) {
+        console.error(`[EMAIL] Sent ledger not written for ${once.key}: ${ledgerError}`);
+      }
+    }
 
     await recordSideEffect('mail.send_draft', 'success', mailbox || null, {
-      draftId
+      draftId,
+      ...(once ? { send_key: once.key } : {}),
+      ...(stampRejection ? { stamp_rejected: true, stamp_rejection: stampRejection } : {}),
+      ...(ledgerError ? { ledger_write_failed: true, ledger_error: String(ledgerError).slice(0, 300) } : {})
     });
     return {
       content: [{
@@ -1428,8 +1754,24 @@ async function sendDraft(accessToken, params) {
     console.error('Error sending draft:', error);
     await recordSideEffect('mail.send_draft', 'failed', params?.mailbox || null, {
       error: error.message,
-      draftId: params?.draftId || null
+      draftId: params?.draftId || null,
+      ...unconfirmedDetails(error)
     });
+    if (error && error.sendUnconfirmed) {
+      let keyed = null;
+      try {
+        keyed = sendOnce.sendOnceOf(typeof getExecutionPolicy === 'function' ? getExecutionPolicy() : null);
+      } catch (policyError) {
+        keyed = null;
+      }
+      const keyedNote = keyed
+        ? `\nThis send is keyed (${keyed.key}): a repeated send_draft asks Sent Items for that key first and sends ` +
+          'nothing if the email is there, so after waiting a minute it is safe to send the draft again.'
+        : '';
+      return {
+        content: [{ type: "text", text: `Draft send UNCONFIRMED: ${error.message}${keyedNote}` }]
+      };
+    }
     return {
       content: [{ type: "text", text: `Error sending draft: ${error.message}` }]
     };
@@ -1626,6 +1968,8 @@ const emailTools = [
           description: "Local file paths to attach (for send/reply/draft/update_draft). Files must be < 3 MB each. On update_draft these are added to the existing draft, not replaced."
         },
         draftId: { type: "string", description: "Draft ID (for update_draft, send_draft)" },
+        sendGuardConfirm: { type: "string", description: "The send_guard confirm token (send/reply): required when an attachment is a house-numbered deliverable; its preview receipt must record exactly these attachments, every recipient and this body. send_draft never sends a house deliverable" },
+        controlPurpose: { type: "string", enum: ["review", "issue"], description: "The purpose the attachments are checked at (send/reply/send_draft; default issue, as send_guard --control-purpose)" },
         // Search parameters
         query: { type: "string", description: "Search text or KQL syntax (for search)" },
         from: { type: "string", description: "Filter by sender email (for search)" },

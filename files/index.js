@@ -6,6 +6,7 @@
 const { ensureAuthenticated } = require('../auth');
 const { enforceFilesPolicy } = require('../policy');
 const { callGraphAPI } = require('../utils/graph-api');
+const { describeFile, moreMatches } = require('./more-matches');
 const config = require('../config');
 const { safeTool } = require('../utils/errors');
 const { validateId } = require('../utils/validate');
@@ -13,6 +14,7 @@ const fs = require('fs');
 const nodePath = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { deliverableRefusal } = require('../deliverables/guard');
 
 /**
  * Build the correct Graph API endpoint for a drive item.
@@ -270,7 +272,8 @@ async function uploadFile(accessToken, params) {
     parentPath = '/',
     parentId,
     driveId,
-    conflictBehavior = 'rename' // rename, replace, fail
+    conflictBehavior = 'rename', // rename, replace, fail
+    controlPurpose
   } = params;
   
   const hasTextContent = typeof content === 'string' && content.length > 0;
@@ -292,7 +295,8 @@ async function uploadFile(accessToken, params) {
     };
   }
 
-  let uploadContent = content;
+  // One buffer: the bytes the deliverable guard decides are the bytes Graph receives (a string goes as UTF-8).
+  let uploadContent = hasTextContent ? Buffer.from(content, 'utf8') : null;
   if (hasBase64Content) {
     if (contentBase64.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(contentBase64)) {
       return { content: [{ type: "text", text: "contentBase64 must be strict RFC 4648 base64" }] };
@@ -303,6 +307,22 @@ async function uploadFile(accessToken, params) {
     }
   }
   
+  // deliverables/guard.DELIVERABLE_GUARD_RULE: the upload's bytes under the name they are filed with, before the PUT.
+  // The name checked must be the name filed: a path separator in fileName, or a query, fragment or /content in a
+  // raw-endpoint parentPath, could file the bytes under another name than the one checked.
+  if (/[\/\\]/.test(fileName) || /[\u0000-\u001f]/.test(fileName)) {
+    return { content: [{ type: "text", text: `OFFICE_UPLOAD_TARGET_AMBIGUOUS: fileName ${JSON.stringify(fileName)} carries a path separator or control character; name the file alone and put its folder in parentPath; nothing was uploaded` }] };
+  }
+  if (typeof parentPath === 'string' && (/[?#]/.test(parentPath) || /\/content\b/i.test(parentPath))) {
+    return { content: [{ type: "text", text: `OFFICE_UPLOAD_TARGET_AMBIGUOUS: parentPath ${JSON.stringify(parentPath)} carries a query, fragment or /content, so the file could be filed under another name than fileName; give the folder only; nothing was uploaded` }] };
+  }
+  const guardRefusal = await deliverableRefusal({
+    channel: 'files', operation: 'upload', documents: [{ name: fileName, data: uploadContent }], purpose: controlPurpose
+  });
+  if (guardRefusal) {
+    return { content: [{ type: "text", text: guardRefusal }] };
+  }
+
   // Path-addressed upload: the base is either "<root>" or "<root>:/a/b:", and the filename is
   // appended inside the same path segment in each case, which the two shapes spell differently.
   const parentBase = driveParentPathEndpoint(parentPath, driveId);
@@ -640,11 +660,10 @@ async function searchFiles(accessToken, params) {
     };
   }
   
-  let searchQuery = query;
-  if (fileTypes && fileTypes.length > 0) {
-    const typeFilter = fileTypes.map(type => `filetype:${type}`).join(' OR ');
-    searchQuery = `${query} AND (${typeFilter})`;
-  }
+  const typeFilter = fileTypes && fileTypes.length > 0
+    ? ` AND (${fileTypes.map(type => `filetype:${type}`).join(' OR ')})`
+    : '';
+  const searchQuery = `${query}${typeFilter}`;
   
   const endpoint = effectiveScope === 'me'
     ? `/me/drive/search(q='${encodeURIComponent(searchQuery)}')`
@@ -698,26 +717,20 @@ async function searchFiles(accessToken, params) {
     }
   }
 
-  if (!items || items.length === 0) {
+  const more = effectiveScope === 'me' ? { count: 0, text: '' } : await moreMatches(accessToken, {
+    query, fileTypes, limit: maxResults, listed: items.map(item => item.resource), loosen: any => `${any}${typeFilter}`
+  });
+
+  if (items.length === 0 && more.count === 0) {
     return {
-      content: [{ type: "text", text: "No files found matching your search." }]
+      content: [{ type: "text", text: `No files found matching your search.${more.text}` }]
     };
   }
 
   const shown = items.slice(0, maxResults);
   const truncated = moreAvailable || (reportedTotal !== null && reportedTotal > shown.length);
 
-  const results = shown.map((item, index) => {
-    const file = effectiveScope === 'me' ? item : item.resource;
-    const driveInfo = file.parentReference?.driveId
-      ? `\n   DriveID: ${file.parentReference.driveId}`
-      : '';
-    return `${index + 1}. ${file.name}
-   Path: ${file.parentReference?.path || 'N/A'}
-   WebURL: ${file.webUrl || 'N/A'}
-   Modified: ${new Date(file.lastModifiedDateTime).toLocaleString()}
-   ID: ${file.id}${driveInfo}`;
-  }).join('\n\n');
+  const results = shown.map((item, index) => describeFile(effectiveScope === 'me' ? item : item.resource, index)).join('\n\n');
 
   // State the total when Graph gives one, and never let a truncated list read
   // as the complete set -- that is what made 51 PDFs look like 20.
@@ -731,7 +744,7 @@ async function searchFiles(accessToken, params) {
   return {
     content: [{
       type: "text",
-      text: `${header}:\n\n${results}${note}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
+      text: `${header}${shown.length ? `:\n\n${results}` : ' matching every word.'}${note}${more.text}\n\nSource: Microsoft Search index (asynchronously crawled); recent changes and timestamps may lag. Use operation "list" on a known folder to check its current contents.`
     }]
   };
 }
@@ -891,6 +904,7 @@ const filesTools = [
         contentBase64: { type: "string", description: "Strict RFC 4648 base64 for binary file content; mutually exclusive with content" },
         parentPath: { type: "string", description: "Parent folder path" },
         parentId: { type: "string", description: "Parent folder ID" },
+        controlPurpose: { type: "string", enum: ["review", "issue"], description: "The purpose an upload is checked at for a house deliverable (default issue, as upload_to_sharepoint)" },
         conflictBehavior: { 
           type: "string", 
           enum: ["rename", "replace", "fail"],

@@ -73,7 +73,7 @@ The server uses a consolidated tool design where each Microsoft 365 domain is ex
 | `teams_meeting` | Teams meetings | `create`, `update`, `cancel`, `find`, `list_transcripts`, `get_transcript`, `get_recordings` |
 | `teams_channel` | Teams channels | `list`, `create`, `get`, `update`, `delete`, `send_message`, `list_messages`, `list_members` |
 | `teams_chat` | Teams chat | `list`, `create`, `get`, `send_message`, `list_messages`, `list_members` |
-| `files` | OneDrive/SharePoint | `list`, `get`, `search`, `upload`, `download`, `cleanup_download`, `create_folder`, `delete`, `move`, `copy`, `share` — all operations support cross-drive via `driveId` |
+| `files` | OneDrive/SharePoint | `list`, `get`, `search`, `upload`, `download`, `cleanup_download`, `create_folder`, `delete`, `move`, `copy`, `share` — all operations support cross-drive via `driveId`. `search` also covers scanned PDFs where the scan index is installed (`SHAREPOINT_SCAN_INDEX`, see `files/scan-index.js`) |
 | `search` | Unified search | Keyword-based search across mail, files, events — returns `ID` and `DriveID` for actionable results |
 | `contacts` | Outlook contacts | `list`, `get`, `create`, `update`, `delete`, `search`, `list_folders` |
 | `planner` | Microsoft Planner | Entity+operation: `plan.list`, `task.create`, `bucket.get_tasks`, `user.lookup`, etc. |
@@ -291,6 +291,14 @@ For Windows background operation:
 - **Client Secrets**: Rotate regularly and use Azure Key Vault in production
 - **Local Paths**: Use environment variables instead of hardcoding paths
 - **Graceful Shutdown**: Proper SIGTERM/SIGINT handling for clean process termination
+- **House deliverables** (`deliverables/guard.js` `DELIVERABLE_GUARD_RULE`): `mail` send / reply / send_draft and `files`
+  upload decide the exact bytes they send with the PuranOS monorepo's `deliverable_provenance` check (loaded by path by
+  `deliverables/outward_check.py`; `OFFICE_MCP_PURANOS_ROOT` names the checkout, default the one this server sits in;
+  `OFFICE_MCP_PYTHON` the interpreter, default `python3`). A house-numbered attachment needs its build receipt and, on
+  mail, `sendGuardConfirm` on `send` or `reply`: the send_guard token whose preview receipt binds these attachments,
+  recipients and body (`send_draft` never sends a house deliverable; a reply is checked as Graph holds its draft, inline
+  attachments from the thread included). Mail with no attachment is not checked; a checker that is absent or fails
+  refuses the send (fail closed).
 
 ## Contributing
 

@@ -94,7 +94,23 @@ const chatToolSchema = {
         'list_messages', 'get_message', 'send_message', 'update_message', 'delete_message',
         'list_members', 'add_member', 'remove_member'
       ]
-    }
+    },
+    chatId: { type: 'string', description: 'Chat ID (for get, update, delete and the message and member operations)' },
+    members: {
+      type: 'array', items: { type: 'string' },
+      description: 'create: user IDs or emails of the OTHER participants. One member = a one-on-one (direct) chat with you; two or more = a group chat.'
+    },
+    topic: { type: 'string', description: 'create (group chats only) / update: chat topic' },
+    content: { type: 'string', description: 'send_message / update_message: message body (HTML allowed)' },
+    messageId: { type: 'string', description: 'Message ID (for get_message, update_message, delete_message)' },
+    replyToId: { type: 'string', description: 'send_message: message ID to reply to' },
+    userId: { type: 'string', description: 'add_member: user ID (or use email)' },
+    email: { type: 'string', description: 'add_member: user email (or use userId)' },
+    roles: { type: 'array', items: { type: 'string' }, description: "add_member: roles, default ['member']" },
+    memberId: { type: 'string', description: 'remove_member: conversation member ID' },
+    maxResults: { type: 'number', description: 'list / list_messages: how many to return (list_messages follows Graph paging; default 25, at most 1000)' },
+    before: { type: 'string', description: 'list_messages: only messages created before this ISO date/time (continues an earlier listing)' },
+    after: { type: 'string', description: 'list_messages: stop at messages created before this ISO date/time' }
   }
 };
 

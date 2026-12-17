@@ -183,10 +183,38 @@ async function listChats(accessToken, params) {
 /**
  * Create a new chat
  */
+/**
+ * Accept members as an array, a JSON-array string or a comma-separated string.
+ * MCP clients that see no declared array type deliver the value as a string.
+ */
+function normalizeMembers(raw) {
+  if (Array.isArray(raw)) return raw.map(String).map(s => s.trim()).filter(Boolean);
+  if (typeof raw !== 'string' || !raw.trim()) return [];
+  const text = raw.trim();
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) return parsed.map(String).map(s => s.trim()).filter(Boolean);
+    } catch (_) { /* fall through to comma split */ }
+  }
+  return text.split(',').map(s => s.trim()).filter(Boolean);
+}
+
 async function createChat(accessToken, params) {
-  const { topic, members } = params;
-  
-  if (!members || !Array.isArray(members) || members.length === 0) {
+  const { topic } = params;
+  let members = normalizeMembers(params.members);
+
+  // Graph requires BOTH participants for a one-on-one chat, including the caller.
+  // A single other member means "direct message that person".
+  let chatType = members.length > 1 ? 'group' : 'oneOnOne';
+  if (members.length === 1) {
+    const me = await callGraphAPI(accessToken, 'GET', 'me', null, { $select: 'id,userPrincipalName,mail' });
+    const self = [me.id, me.userPrincipalName, me.mail].filter(Boolean).map(s => s.toLowerCase());
+    if (!self.includes(members[0].toLowerCase())) members = [me.id, members[0]];
+    chatType = 'oneOnOne';
+  }
+
+  if (!members || members.length === 0) {
     return {
       content: [{ 
         type: "text", 
@@ -197,7 +225,7 @@ async function createChat(accessToken, params) {
   
   // Create the chat object
   const newChat = {
-    chatType: members.length > 1 ? 'group' : 'oneOnOne',
+    chatType,
     members: members.map(member => ({
       '@odata.type': '#microsoft.graph.aadUserConversationMember',
       roles: ['owner'],
@@ -206,7 +234,7 @@ async function createChat(accessToken, params) {
   };
   
   // Add the topic for group chats
-  if (topic && members.length > 1) {
+  if (topic && chatType === 'group') {
     newChat.topic = topic;
   }
   
@@ -342,53 +370,131 @@ async function deleteChat(accessToken, params) {
 }
 
 /**
- * List messages in a chat
+ * List messages in a chat, newest first.
+ *
+ * Graph returns a chat's messages a page at a time (often fewer than $top) with @odata.nextLink for the rest, so this
+ * follows nextLink until maxResults messages are collected (default 25, at most 1000). `before` (ISO date/time) starts
+ * the listing below that time (server-side: createdDateTime lt, with $orderby createdDateTime desc); `after` stops it
+ * once messages are older than that time. When more remain, the output names the `before` value that continues it.
  */
+const MAX_LIST_MESSAGES = 1000;
+const GRAPH_CHAT_MESSAGES_PAGE = 50;
+
+function parseInstant(value, name) {
+  if (value === undefined || value === null || value === '') return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error(`Invalid ${name}: ${value} (an ISO date or date/time is expected)`);
+  }
+  return date;
+}
+
 async function listChatMessages(accessToken, params) {
-  const { chatId, maxResults = 25 } = params;
-  
+  const { chatId } = params;
+
   if (!chatId) {
     return {
-      content: [{ 
-        type: "text", 
-        text: "Missing required parameter: chatId" 
+      content: [{
+        type: "text",
+        text: "Missing required parameter: chatId"
       }]
     };
   }
-  
-  const response = await callGraphAPI(
-    accessToken,
-    'GET',
-    `chats/${chatId}/messages`,
-    null,
-    {
-      $top: maxResults,
-      $orderby: 'createdDateTime desc'
+
+  let before;
+  let after;
+  try {
+    before = parseInstant(params.before, 'before');
+    after = parseInstant(params.after, 'after');
+  } catch (error) {
+    return { content: [{ type: "text", text: error.message }] };
+  }
+  const requested = parseInt(params.maxResults ?? 25, 10);
+  const maxResults = Math.min(Math.max(Number.isFinite(requested) ? requested : 25, 1), MAX_LIST_MESSAGES);
+
+  const query = {
+    $top: Math.min(GRAPH_CHAT_MESSAGES_PAGE, maxResults),
+    $orderby: 'createdDateTime desc'
+  };
+  if (before) {
+    query.$filter = `createdDateTime lt ${before.toISOString()}`;
+  }
+
+  const messages = [];
+  let response = await callGraphAPI(accessToken, 'GET', `chats/${chatId}/messages`, null, query);
+  let reachedAfter = false;
+  let more = false;
+  let pages = 1;
+  for (;;) {
+    const page = response.value || [];
+    let index = 0;
+    for (; index < page.length; index += 1) {
+      const message = page[index];
+      if (after && new Date(message.createdDateTime) < after) {
+        reachedAfter = true;
+        break;
+      }
+      if (messages.length >= maxResults) break;
+      messages.push(message);
     }
-  );
-  
-  if (!response.value || response.value.length === 0) {
+    const nextLink = response['@odata.nextLink'];
+    if (reachedAfter) break;
+    if (messages.length >= maxResults) {
+      more = index < page.length || Boolean(nextLink);
+      break;
+    }
+    if (!nextLink) break;
+    response = await callGraphAPI(accessToken, 'GET', nextLink);
+    pages += 1;
+  }
+
+  if (messages.length === 0) {
     return {
       content: [{ type: "text", text: "No messages found in this chat." }]
     };
   }
-  
+
   // Format the message list
-  const messageList = response.value.map((message, index) => {
+  const messageList = messages.map((message, index) => {
     const sender = message.from?.user?.displayName || message.from?.user?.id || message.from?.application?.displayName || 'Unknown';
     const createdTime = formatDate(message.createdDateTime);
     const hasAttachments = message.attachments && message.attachments.length > 0;
     const contentPreview = message.body?.content ? truncateContent(message.body.content, 100) : 'No content';
-    
+
     return `${index + 1}. From: ${sender} (${createdTime})\n   ID: ${message.id}\n   ${hasAttachments ? 'Has attachments' : 'No attachments'}\n   ${contentPreview}\n`;
   }).join('\n');
-  
+
+  const oldest = messages[messages.length - 1].createdDateTime;
+  const window = [before ? `before ${before.toISOString()}` : null, after ? `after ${after.toISOString()}` : null]
+    .filter(Boolean).join(', ');
+  const footer = more
+    ? `\n\nMore messages are older than these: call list_messages again with before: "${oldest}".`
+    : '';
+
   return {
-    content: [{ 
-      type: "text", 
-      text: `Found ${response.value.length} messages in chat (newest first):\n\n${messageList}` 
+    content: [{
+      type: "text",
+      text: `Found ${messages.length} messages in chat (newest first${window ? `, ${window}` : ''}; ${pages} page${pages === 1 ? '' : 's'}):\n\n${messageList}${footer}`
     }]
   };
+}
+
+/**
+ * A quoted message (a reply's messageReference attachment): the quoted message's id, sender and preview, from the
+ * attachment's JSON content, so the quoted message can be read with get_message.
+ */
+function describeMessageReference(attachment) {
+  let reference;
+  try {
+    reference = typeof attachment.content === 'string' ? JSON.parse(attachment.content) : attachment.content;
+  } catch (error) {
+    return '';
+  }
+  if (!reference || typeof reference !== 'object') return '';
+  const sender = reference.messageSender?.user?.displayName || reference.messageSender?.application?.displayName || 'Unknown';
+  const id = reference.messageId || attachment.id || 'unknown';
+  const preview = reference.messagePreview ? ` "${String(reference.messagePreview).replace(/\s+/g, ' ').trim()}"` : '';
+  return `\n      Quotes message ${id} from ${sender}:${preview}`;
 }
 
 /**
@@ -429,7 +535,8 @@ async function getChatMessage(accessToken, params) {
   let attachments = 'No attachments';
   if (message.attachments && message.attachments.length > 0) {
     attachments = message.attachments.map((attachment, index) => {
-      return `   ${index + 1}. ${attachment.name || 'Unnamed'} (${attachment.contentType || 'Unknown type'})`;
+      const line = `   ${index + 1}. ${attachment.name || 'Unnamed'} (${attachment.contentType || 'Unknown type'})`;
+      return attachment.contentType === 'messageReference' ? `${line}${describeMessageReference(attachment)}` : line;
     }).join('\n');
   }
   
