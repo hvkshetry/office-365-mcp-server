@@ -19,6 +19,9 @@ const { withMailStructuredContent } = require('./results');
 // over the whole scope plus a scan of subject, body and sender text of up to MAIL_BODY_SCAN_LIMIT messages in the
 // date window, newest first where Graph allows the sort), and every result states what was searched: fields, engine, pages, messages scanned and
 // whether the scan covered its whole window (structuredContent.searched and the text).
+// MAIL_WORDS_RULE (2026-12-23): several plain words went out as one exact phrase, which mostly found nothing. They now
+// ask for mail that holds ALL the words, in any order; when the index holds none, for mail that holds ANY of them,
+// and the result says so. A "quoted phrase" stays whole; KQL is sent as written.
 const MAIL_SEARCH_RULE = 'email/search.MAIL_SEARCH_RULE: every tier pages to maxResults; the plain-text fallback '
   + 'scans bodies; every result states what was searched (fields, engine, pages, scanned, window complete)';
 const MAIL_SEARCH_LIMIT = 1000;          // Graph message $search's own service ceiling
@@ -70,6 +73,33 @@ function searchTerms(text) {
     .split(/\s+/)
     .map(t => t.replace(/^["']+|["']+$/g, '').toLowerCase())
     .filter(Boolean);
+}
+
+const COMMON_WORDS = new Set(['a', 'an', 'and', 'are', 'as', 'at', 'by', 'for', 'from', 'in', 'is', 'of', 'on', 'or',
+  'the', 'to', 'with']);
+const KQL_WORDS = new Set(['AND', 'OR', 'NOT', 'NEAR', 'ONEAR', 'XOR', 'WORDS']);
+
+// The words a plain query is searched by (MAIL_WORDS_RULE): a quoted phrase is one word (a quote mark after a digit is
+// an inch mark), punctuation around a word goes, a repeat counts once. Lower-case common words are left out, and
+// named, while two other words remain; else the query stays one phrase ("pump A", "IS 456").
+function plainWords(query) {
+  const words = new Map();
+  for (const match of String(query || '').matchAll(/(?<!\d)"([^"]+)"|[^\s"]+/g)) {
+    const word = (match[1] || match[0]).replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{M}\p{N}*]+$/gu, '');
+    if (/[\p{L}\p{N}]/u.test(word) && !words.has(word.toLowerCase())) words.set(word.toLowerCase(), word);
+  }
+  const all = [...words.values()];
+  const telling = all.filter(word => !COMMON_WORDS.has(word.toLowerCase()));
+  if (telling.length > 1) {
+    return { words: all.filter(word => !COMMON_WORDS.has(word)), leftOut: all.filter(word => COMMON_WORDS.has(word)) };
+  }
+  if (telling.length === 1 && /\s/.test(telling[0])) return { words: telling, leftOut: [] };   // for "gas engine"
+  return { words: all.length === 1 ? all : [], leftOut: [] };
+}
+
+// A plain word goes bare, so its plural is found too; a phrase, a tag and a word KQL reserves go in quotes.
+function kqlWord(word) {
+  return /^[\p{L}\p{M}\p{N}]+\*?$/u.test(word) && !KQL_WORDS.has(word) ? word : `"${word}"`;
 }
 
 function windowText(startDate, endDate) {
@@ -171,20 +201,9 @@ async function handleEmailSearch(args) {
       });
     }
 
-    // Build KQL query from parameters
-    const kqlQuery = buildKQLQuery({
-      query,
-      from,
-      to,
-      subject,
-      hasAttachments,
-      isRead,
-      importance,
-      startDate,
-      endDate
-    });
-
-    console.error(`Unified search - KQL Query: ${kqlQuery}`);
+    // Several plain words: mail with all of them, then mail with any of them (MAIL_WORDS_RULE)
+    const { words, leftOut } = isKQLFormat(query) ? { words: [], leftOut: [] } : plainWords(query);
+    const passes = words.length > 1 ? ['all', 'any'] : [null];
     console.error(`Search endpoint: ${searchEndpoint}`);
 
     // Dates belong in the KQL expression too. Routing text + dates directly to
@@ -195,65 +214,81 @@ async function handleEmailSearch(args) {
     // and returns immutable IDs incompatible with read/get_attachment across mailboxes.
     // Tier 2 ($search on the scoped REST endpoint) handles external mailboxes correctly.
 
-    // Tier 1: Try Microsoft Search API (most powerful) - skip if folder or external mailbox
-    if ((useRelevance || isComplexKQLQuery(kqlQuery)) && !folderToSearch && (!mailbox || mailbox === 'me')) {
+    let failure = null;
+    for (const match of passes) {
+      const passLimit = match === 'any' ? Math.min(limit, MAIL_SEARCH_DEFAULT) : limit;
+      const kqlQuery = buildKQLQuery({
+        query, words, match, from, to, subject, hasAttachments, isRead, importance, startDate, endDate
+      });
+      const matched = match && { kind: match, words, leftOut };
+      console.error(`Unified search - KQL Query: ${kqlQuery}`);
+
+      // Tier 1: Try Microsoft Search API (most powerful) - skip if folder or external mailbox
+      if ((useRelevance || match || isComplexKQLQuery(kqlQuery)) && !folderToSearch
+          && (!mailbox || mailbox === 'me')) {
+        try {
+          return await searchUsingMicrosoftSearchAPI(accessToken, {
+            query: kqlQuery,
+            maxResults: passLimit,
+            useRelevance: useRelevance || match === 'any',   // the most relevant mail first
+            includeDeleted,
+            matched
+          });
+        } catch (error) {
+          console.error('Microsoft Search API failed, falling back:', error.message);
+        }
+      }
+
+      // Tier 2: Try $search with KQL
       try {
-        return await searchUsingMicrosoftSearchAPI(accessToken, {
+        return await searchUsingGraphSearch(accessToken, {
           query: kqlQuery,
-          maxResults: limit,
-          useRelevance,
-          includeDeleted
+          endpoint: searchEndpoint,
+          maxResults: passLimit,
+          allowEmpty: usesKqlOnly && match !== 'all',
+          matched
         });
       } catch (error) {
-        console.error('Microsoft Search API failed, falling back:', error.message);
+        failure = error;
+        if (!error.isEmptyResult) break;     // a failed search says nothing about the mail: do not widen it
       }
     }
 
-    // Tier 2: Try $search with KQL
-    try {
-      return await searchUsingGraphSearch(accessToken, {
-        query: kqlQuery,
-        endpoint: searchEndpoint,
-        maxResults: limit,
-        allowEmpty: usesKqlOnly
-      });
-    } catch (error) {
-      console.error('Graph $search failed, falling back to $filter:', error.message);
+    console.error('Graph $search failed, falling back to $filter:', failure.message);
 
-      // Why Tier 2 gave up, carried into the Tier 3 result text. Silently degrading from a
-      // body-capable search to a subject-only one produces an answer that LOOKS authoritative
-      // and is not: a caller reads "no emails found" as "the mailbox has nothing", when in
-      // fact bodies were never read. A transient 401/429/5xx must not be indistinguishable
-      // from a genuine empty mailbox.
-      const degradedBecause = error && error.isEmptyResult
-        ? '$search matched nothing'
-        : `$search failed (${(error && error.message) || 'unknown error'})`;
+    // Why Tier 2 gave up, carried into the Tier 3 result text. Silently degrading from a
+    // body-capable search to a subject-only one produces an answer that LOOKS authoritative
+    // and is not: a caller reads "no emails found" as "the mailbox has nothing", when in
+    // fact bodies were never read. A transient 401/429/5xx must not be indistinguishable
+    // from a genuine empty mailbox.
+    const degradedBecause = failure.isEmptyResult
+      ? `$search matched nothing${words.length > 1 ? ', for all the words or for any of them' : ''}`
+      : `$search failed (${failure.message || 'unknown error'})`;
 
-      // from/to/hasAttachments/importance cannot fall back to $filter (Graph 400); a $search
-      // error here means no usable result, so return empty rather than a mis-broadened $filter.
-      if (usesKqlOnly || isKQLFormat(query || '')) {
-        return { isError: !error.isEmptyResult, content: [{ type: "text", text:
-          `Search returned no usable results (${degradedBecause}; KQL or from/to/hasAttachments/`
-          + `importance predicates cannot fall back to a subject filter, so no second attempt was made).`
-          + (error.isEmptyResult ? '' : ' The mailbox search failed; this is not evidence of absence.') }] };
-      }
-
-      // Tier 3: a subject $filter over the whole scope plus a body scan of the window (MAIL_SEARCH_RULE)
-      return await searchUsingFilterAndBodyScan(accessToken, {
-        query,
-        from,
-        to,
-        subject,
-        hasAttachments,
-        isRead,
-        importance,
-        startDate,
-        endDate,
-        endpoint: searchEndpoint,
-        maxResults: limit,
-        degradedBecause
-      });
+    // from/to/hasAttachments/importance cannot fall back to $filter (Graph 400); a $search
+    // error here means no usable result, so return empty rather than a mis-broadened $filter.
+    if (usesKqlOnly || isKQLFormat(query || '')) {
+      return { isError: !failure.isEmptyResult, content: [{ type: "text", text:
+        `Search returned no usable results (${degradedBecause}; KQL or from/to/hasAttachments/`
+        + `importance predicates cannot fall back to a subject filter, so no second attempt was made).`
+        + (failure.isEmptyResult ? '' : ' The mailbox search failed; this is not evidence of absence.') }] };
     }
+
+    // Tier 3: a subject $filter over the whole scope plus a body scan of the window (MAIL_SEARCH_RULE)
+    return await searchUsingFilterAndBodyScan(accessToken, {
+      query,
+      from,
+      to,
+      subject,
+      hasAttachments,
+      isRead,
+      importance,
+      startDate,
+      endDate,
+      endpoint: searchEndpoint,
+      maxResults: limit,
+      degradedBecause
+    });
   } catch (error) {
     console.error('Error in unified email search:', error);
     return {
@@ -274,9 +309,13 @@ function buildKQLQuery(params) {
   if (!params.query || params.query === '' || params.query.trim() === '') {
     // Don't add any query term for empty queries
   } else if (isKQLFormat(params.query)) {
-    kql.push(params.query);
+    // Bracketed: AND binds before OR, so "a OR b" would leave the sender and date limits on b alone
+    kql.push(/\sOR\s/.test(params.query) ? `(${params.query})` : params.query);
+  } else if (params.match) {
+    kql.push(`(${params.words.map(kqlWord).join(params.match === 'any' ? ' OR ' : ' AND ')})`);
   } else if (params.query !== '*') {
-    kql.push(`(subject:"${params.query}" OR body:"${params.query}" OR from:"${params.query}")`);
+    const word = params.words?.[0] || params.query;
+    kql.push(`(subject:"${word}" OR body:"${word}" OR from:"${word}")`);
   }
 
   if (params.from) {
@@ -331,13 +370,16 @@ function isKQLFormat(query = '') {
     'received:'
   ];
 
+  // Operators are upper case in KQL: "terms and conditions" is three plain words. A minus before a word leaves it out.
   const kqlPatterns = [
-    /^OR\s+/i,
-    /^AND\s+/i,
-    /^NOT\s+/i,
-    /\sOR\s+/i,
-    /\sAND\s+/i,
-    /\sNOT\s+/i
+    /(^|\s)-\p{L}/u,
+    /\sO?NEAR(\([^)]*\))?\s/,
+    /^OR\s+/,
+    /^AND\s+/,
+    /^NOT\s+/,
+    /\sOR\s+/,
+    /\sAND\s+/,
+    /\sNOT\s+/
   ];
 
   return kqlOperators.some(op => query.includes(op)) ||
@@ -389,11 +431,31 @@ function parseRelativeDate(dateStr) {
   return dateStr;
 }
 
+// What a several-word search matched (MAIL_WORDS_RULE): mail with only some of the words never reads as a full match.
+// Its words are looked for in everything the index holds of a mail, attachments included, not three fields alone.
+const WORD_FIELDS = [...INDEX_FIELDS, 'other indexed text such as attachments'];
+
+function matchedFields(matched) {
+  if (!matched) return { fields: INDEX_FIELDS };
+  return { fields: WORD_FIELDS, match: matched.kind === 'any' ? 'any word' : 'all words', words: matched.words,
+    ...(matched.leftOut.length > 0 ? { wordsLeftOut: matched.leftOut } : {}) };
+}
+
+function matchedText(matched, found) {
+  if (!matched) return `${found}\n`;
+  const words = matched.words.join(', ');
+  const leftOut = matched.leftOut.length > 0 ? ` Common words left out: ${matched.leftOut.join(', ')}.` : '';
+  return matched.kind === 'any'
+    ? `NO EMAIL FOUND WITH ALL THE WORDS (${words}).${leftOut} These hold at least one of them, perhaps in an `
+      + `attachment, so check each.\n${found}\n`
+    : `${found}\nWith all the words, in any order: ${words}.${leftOut} Put them in quotes for the exact phrase.\n`;
+}
+
 /**
  * Search using Microsoft Search API for relevance ranking; pages with from/size to maxResults.
  */
 async function searchUsingMicrosoftSearchAPI(accessToken, params) {
-  const { query, maxResults, useRelevance, includeDeleted, mailbox } = params;
+  const { query, maxResults, useRelevance, includeDeleted, matched } = params;
   const limit = resultLimit(maxResults);
   const hits = [];
   let pages = 0;
@@ -447,13 +509,13 @@ async function searchUsingMicrosoftSearchAPI(accessToken, params) {
   const sortNote = useRelevance ? ' (sorted by relevance)' : ' (sorted by date)';
   const coverage = searchCoverage('microsoft-search', kept.length, limit,
     more || hits.length > limit || (total !== null && total > kept.length), pages,
-    { engine: 'Microsoft Search index', fields: INDEX_FIELDS, query });
+    { engine: 'Microsoft Search index', query, ...matchedFields(matched) });
 
   return withMailStructuredContent({
     structuredContent: { ...coverage, emails },
     content: [{
       type: "text",
-      text: `Found ${kept.length} emails${sortNote}:\n${coverage.note}\n\n${emailsList}`
+      text: `${matchedText(matched, `Found ${kept.length} emails${sortNote}:`)}${coverage.note}\n\n${emailsList}`
     }]
   });
 }
@@ -462,7 +524,7 @@ async function searchUsingMicrosoftSearchAPI(accessToken, params) {
  * Search using Graph API $search parameter; follows @odata.nextLink to maxResults.
  */
 async function searchUsingGraphSearch(accessToken, params) {
-  const { query, endpoint, maxResults, allowEmpty = false, mailbox } = params;
+  const { query, endpoint, maxResults, allowEmpty = false, matched } = params;
   const limit = resultLimit(maxResults);
 
   const queryParams = {
@@ -474,7 +536,7 @@ async function searchUsingGraphSearch(accessToken, params) {
   };
 
   const { values, pages, hasMore } = await collectPages(accessToken, endpoint, queryParams, limit);
-  const searched = { engine: 'Graph $search index', fields: INDEX_FIELDS, query };
+  const searched = { engine: 'Graph $search index', query, ...matchedFields(matched) };
 
   if (values.length === 0) {
     if (allowEmpty) {
@@ -485,7 +547,8 @@ async function searchUsingGraphSearch(accessToken, params) {
       return withMailStructuredContent({
         structuredContent: { ...coverage, emails: [] },
         content: [{ type: "text", text: "No emails found matching your search (the $search index covers "
-          + `subject, body and sender).\n${coverage.note}` }]
+          + `${matched ? 'subject, body, sender and other indexed text' : 'subject, body and sender'}).\n`
+          + coverage.note }]
       });
     }
     console.error('Graph $search returned 0 results, falling back to $filter');
@@ -504,7 +567,7 @@ async function searchUsingGraphSearch(accessToken, params) {
     structuredContent: { ...coverage, emails },
     content: [{
       type: "text",
-      text: `Found ${values.length} emails:\n${coverage.note}\n\n${emailsList}`
+      text: `${matchedText(matched, `Found ${values.length} emails:`)}${coverage.note}\n\n${emailsList}`
     }]
   });
 }

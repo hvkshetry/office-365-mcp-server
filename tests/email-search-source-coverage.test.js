@@ -76,6 +76,56 @@ describe('source-review searches preserve full-text predicates and disclose boun
     expect(encoded).toContain('\\"Banthar\\"');
   });
 
+  // MAIL_WORDS_RULE: several plain words went out as one exact phrase and mostly found nothing
+  const searches = calls => calls.map(c => JSON.parse(c[4].$search));
+
+  it('asks for mail with all the words, in any order, and keeps a quoted phrase whole', async () => {
+    const { search, callGraphAPI } = setup();
+    const result = await search({ query: 'the "gas engine" quote, for Pump-12', from: 'engineer@example.com',
+      mailbox: 'engineer@example.com' });
+    expect(searches(callGraphAPI.mock.calls)).toEqual(
+      ['("gas engine" AND quote AND "Pump-12") AND from:engineer@example.com']);
+    expect(result.structuredContent.searched).toMatchObject({ match: 'all words',
+      words: ['gas engine', 'quote', 'Pump-12'], wordsLeftOut: ['the', 'for'] });
+    expect(result.content[0].text).toMatch(/^Found 1 emails.*\nWith all the words, in any order: .*left out: the, for/);
+  });
+
+  it('asks for any of the words only when no mail holds them all, and says so first', async () => {
+    const { search, callGraphAPI } = setup();
+    callGraphAPI.mockResolvedValueOnce({ value: [] });
+    const result = await search({ query: 'terms and conditions', startDate: '2026-09-01',
+      mailbox: 'engineer@example.com' });
+    expect(searches(callGraphAPI.mock.calls)).toEqual(['(terms AND conditions) AND received>=2026-09-01',
+      '(terms OR conditions) AND received>=2026-09-01']);
+    expect(result.structuredContent.searched.match).toBe('any word');
+    expect(result.content[0].text).toMatch(/^NO EMAIL FOUND WITH ALL THE WORDS \(terms, conditions\)/);
+  });
+
+  it.each([
+    // A letter or a number that says which one is part of the name: dropping it would find every pump
+    ['pump a', '(subject:"pump a" OR body:"pump a" OR from:"pump a")'],
+    ['IS 456', '(subject:"IS 456" OR body:"IS 456" OR from:"IS 456")'],
+    ['for "gas engine"', '(subject:"gas engine" OR body:"gas engine" OR from:"gas engine")'],
+    ['Phase A motor', '(Phase AND A AND motor)'],
+    ['पानी की टंकी,', '(पानी AND की AND टंकी)'],
+    ['2" pipe 4" valve', '(2 AND pipe AND 4 AND valve)'],
+    ['pump NEAR quote', 'pump NEAR quote'],
+    ['pump -spam', 'pump -spam'],
+    ['invoice OR receipt', '(invoice OR receipt)']
+  ])('sends %s as %s', async (query, sent) => {
+    const { search, callGraphAPI } = setup();
+    await search({ query, mailbox: 'engineer@example.com' });
+    expect(searches(callGraphAPI.mock.calls)).toEqual([sent]);
+  });
+
+  it('does not widen a search that failed: the subject and body scan for all the words takes over', async () => {
+    const { search, callGraphAPI } = setup();
+    callGraphAPI.mockRejectedValueOnce(new Error('service unavailable'));
+    const result = await search({ query: 'drawing review', mailbox: 'engineer@example.com' });
+    expect(callGraphAPI.mock.calls.filter(c => c[4]?.$search)).toHaveLength(1);
+    expect(result.structuredContent.method).toBe('filter-and-body-scan');
+  });
+
   it('keeps text plus dates on full-text search, including body matches', async () => {
     const { search, callGraphAPI } = setup();
     await search({ query: 'Sterling', startDate: '2026-09-01', mailbox: 'engineer@example.com' });

@@ -82,6 +82,14 @@ describe('email search predicate routing (Graph "too complex" 400 fix)', () => {
     expect(anyFilterIncludes(gets, 'from/emailAddress/address')).toBe(false);
   });
 
+  it('keeps the sender and date limits on every word of an OR query', async () => {
+    const { handleEmailSearch, callGraphAPI } = loadSearchWithMocks();
+    await handleEmailSearch({ query: 'invoice OR receipt', from: 'sender@example.com', startDate: '2026-06-01' });
+
+    expect(messageGetCalls(callGraphAPI)[0].queryParams.$search).toContain(
+      '(invoice OR receipt) AND from:sender@example.com AND received>=2026-06-01');
+  });
+
   it('date-only search keeps the $filter path with a valid $orderby', async () => {
     const { handleEmailSearch, callGraphAPI } = loadSearchWithMocks();
     await handleEmailSearch({ startDate: '2026-06-01', endDate: '2026-07-31' });

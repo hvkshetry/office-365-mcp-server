@@ -33,7 +33,7 @@ const MAIL_TRANSMITS = {
     call: 'sendMail',
     thing: 'the email',
     check: 'First check the sending mailbox\'s Sent Items: mail { operation: "search", mailbox: "<the sending ' +
-      'mailbox>", folderName: "sent", query: "<the subject>", startDate: "1d" }.',
+      'mailbox>", folderName: "sent", query: "\\"<the subject>\\"", startDate: "1d" }.',
     again: 'send it once more'
   },
   sendDraft: {
@@ -42,8 +42,8 @@ const MAIL_TRANSMITS = {
     call: 'the send of the draft',
     thing: 'the draft',
     check: 'First check whether the draft went out. A sent draft leaves Drafts and appears in Sent Items, so search ' +
-      'both: mail { operation: "search", mailbox: "<the sending mailbox>", folderName: "sent", query: "<the ' +
-      'draft\'s subject>", startDate: "1d" }, then the same search with folderName: "drafts".',
+      'both: mail { operation: "search", mailbox: "<the sending mailbox>", folderName: "sent", query: "\\"<the ' +
+      'draft\'s subject>\\"", startDate: "1d" }, then the same search with folderName: "drafts".',
     again: 'send the same draft once more (mail { operation: "send_draft", draftId: "<the draft>" }), never a new copy'
   },
   reply: {
@@ -53,7 +53,7 @@ const MAIL_TRANSMITS = {
     thing: 'the reply',
     check: 'First check the replying mailbox\'s Sent Items for the reply, whose subject is the original\'s, usually ' +
       'with "RE:" before it: mail { operation: "search", mailbox: "<the replying mailbox>", folderName: "sent", ' +
-      'query: "<the original subject>", startDate: "1d" }.',
+      'query: "\\"<the original subject>\\"", startDate: "1d" }.',
     again: 'reply once more'
   },
   replyAll: {
@@ -63,7 +63,7 @@ const MAIL_TRANSMITS = {
     thing: 'the reply',
     check: 'First check the replying mailbox\'s Sent Items for the reply, whose subject is the original\'s, usually ' +
       'with "RE:" before it: mail { operation: "search", mailbox: "<the replying mailbox>", folderName: "sent", ' +
-      'query: "<the original subject>", startDate: "1d" }.',
+      'query: "\\"<the original subject>\\"", startDate: "1d" }.',
     again: 'reply once more'
   }
 };
